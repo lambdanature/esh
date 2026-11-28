@@ -50,6 +50,9 @@ build; plain warnings (such as `missing_docs`) don't, but fix them anyway.
 
 The backlog is the [GitHub issues](https://github.com/lambdanature/esh/issues).
 
+**Always work in a worktree and always submit changes as a pull request.
+Never commit to `main` directly**, not even for small fixes or docs.
+
 1. Only take an issue nobody is assigned to. When you start, assign it to
    the maintainer you work for (not to a bot account).
 2. Work in a worktree `.claude/worktrees/N-short-name` on a branch of
