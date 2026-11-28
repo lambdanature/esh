@@ -43,6 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+      # Same tool as `make audit`; fails only on vulnerabilities, and needs
+      # no token (rustsec/audit-check needed write access to post results).
+      - run: cargo audit
