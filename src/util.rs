@@ -128,6 +128,22 @@ pub fn make_env_ident<T: AsRef<str>>(input: T) -> String {
     result
 }
 
+/// Work out `(is_verbose, level_filter)` from the `-q` flag and `-v` count.
+///
+/// Quiet wins over verbose: it logs errors only and is never verbose.
+const fn log_levels(quiet: bool, verbose: u8) -> (bool, LevelFilter) {
+    if quiet {
+        return (false, LevelFilter::ERROR);
+    }
+    let level_filter = match verbose {
+        0 => LevelFilter::WARN,
+        1 => LevelFilter::INFO,
+        2 => LevelFilter::DEBUG,
+        _ => LevelFilter::TRACE,
+    };
+    (verbose > 0, level_filter)
+}
+
 /// Initialise the global tracing/logging subscriber.
 ///
 /// Sets up a compact stderr logger and installs a panic hook that logs panics.  When the
@@ -145,18 +161,7 @@ pub fn init_tracing<T: AsRef<str>>(
     quiet: bool,
     verbose: u8,
 ) -> Result<(bool, LevelFilter), ShellError> {
-    let is_verbose = !quiet && verbose > 0;
-
-    let level_filter = if quiet {
-        LevelFilter::ERROR
-    } else {
-        match verbose {
-            0 => LevelFilter::WARN,
-            1 => LevelFilter::INFO,
-            2 => LevelFilter::DEBUG,
-            _ => LevelFilter::TRACE,
-        }
-    };
+    let (is_verbose, level_filter) = log_levels(quiet, verbose);
 
     // Bridge log crate macros to tracing (for library code that uses log::*)
     #[cfg(feature = "tracing-log")]
@@ -375,13 +380,20 @@ mod tests {
         );
     }
 
+    // init_tracing can only succeed once per process, so the level
+    // computation is tested through log_levels directly.
     #[test]
-    fn init_tracing_quiet_overrides_verbose() {
-        // We can't call init_tracing successfully twice, but we can verify
-        // the level computation logic by inspecting the return when it
-        // does succeed. Since we can't guarantee ordering, test the logic
-        // directly.
-        let is_verbose = !true && 3 > 0; // quiet=true, verbose=3
-        assert!(!is_verbose, "quiet should suppress verbose");
+    fn log_levels_quiet_overrides_verbose() {
+        assert_eq!(log_levels(true, 0), (false, LevelFilter::ERROR));
+        assert_eq!(log_levels(true, 3), (false, LevelFilter::ERROR));
+    }
+
+    #[test]
+    fn log_levels_by_verbosity() {
+        assert_eq!(log_levels(false, 0), (false, LevelFilter::WARN));
+        assert_eq!(log_levels(false, 1), (true, LevelFilter::INFO));
+        assert_eq!(log_levels(false, 2), (true, LevelFilter::DEBUG));
+        assert_eq!(log_levels(false, 3), (true, LevelFilter::TRACE));
+        assert_eq!(log_levels(false, u8::MAX), (true, LevelFilter::TRACE));
     }
 }
