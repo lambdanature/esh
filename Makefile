@@ -1,6 +1,8 @@
 # Variables
 NAME=$(shell awk -F' *= *' '/^name/ {gsub(/"/, "", $$2); print $$2; exit}' Cargo.toml)
 VERSION=$(shell awk -F' *= *' '/^version/ {gsub(/"/, "", $$2); print $$2; exit}' Cargo.toml)
+# Ask git for the hooks folder: in a worktree .git is a file, not a folder
+HOOK=$(shell git rev-parse --git-path hooks)/pre-commit
 
 .PHONY: all build test check audit outdated clean help tools update init-git
 .PHONY: check-precommit test-release
@@ -23,15 +25,15 @@ test-release: ## Run tests in release mode
 	cargo nextest run --release
 
 check-precommit:
-	@diff -uN .git/hooks/pre-commit .git-pre-commit-template || ( \
+	@diff -uN "$(HOOK)" .git-pre-commit-template || ( \
           echo "+-------------------------------------------------------+"; \
           echo "| ERROR: pre-commit outdated, 'make init-git' to update |"; \
           echo "+-------------------------------------------------------+"; \
 	   exit 1)
-	@echo "pre-commit: ✅ Up to date: .git/hooks/pre-commit (.git-pre-commit-template)"
+	@echo "pre-commit: ✅ Up to date: $(HOOK) (.git-pre-commit-template)"
 
 precommit: check-precommit
-	.git/hooks/pre-commit
+	"$(HOOK)"
 
 verify-msrv:
 	cargo msrv verify
@@ -68,7 +70,7 @@ tools: ## Update the rust environment
 	cargo install --locked cargo-msrv
 
 init-git: ## Install precommit hooks
-	install -m 755 .git-pre-commit-template .git/hooks/pre-commit
+	install -m 755 .git-pre-commit-template "$(HOOK)"
 
 help: ## Display this help screen
 	@echo; echo "  Welcome to $(NAME)-v$(VERSION), available targets:"; echo
