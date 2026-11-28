@@ -1,5 +1,11 @@
 # Releases
 
+## 0.1.2 - unreleased
+
+### Dependencies
+
+- **Removed the unused `test-log` dependency.** Programs that use esh no longer download and build it.
+
 ## 0.1.1 - 2026-02-18
 
 ### Safety & Security
