@@ -1,6 +1,7 @@
 [test_config]
 # General Execution
 all-targets = true
+all-features = true
 force-clean = true
 ignore-panics = true
 run-types = ["Tests", "Lib", "Bins"]
