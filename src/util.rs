@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn get_cmd_basename_returns_nonempty() {
         let name = get_cmd_basename("test-fallback");
-        assert!(!name.is_empty());
+        assert_ne!(name, "");
     }
 
     #[test]
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn get_cmd_fallback_returns_nonempty() {
         let name = get_cmd_fallback();
-        assert!(!name.is_empty());
+        assert_ne!(name, "");
     }
 
     #[test]
