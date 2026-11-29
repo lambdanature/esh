@@ -6,12 +6,14 @@ use clap::{
 use thiserror::Error;
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tracing::{info, warn};
 
-use crate::die;
+use crate::repl::{LineSource, LoopStep, StdinSource};
 
 /// Errors returned by shell operations.
 #[derive(Error, Debug)]
@@ -31,6 +33,11 @@ pub enum ShellError {
     /// The supplied arguments could not be parsed
     #[error("Argument error: {0}")]
     ArgumentError(#[from] clap::Error),
+
+    /// One line of interactive input was rejected (too long, not UTF-8);
+    /// the prompt reports it and reads the next line
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 
     /// Catch-all for standard IO issues
     #[error("IO Error: {0}")]
@@ -102,11 +109,12 @@ struct BasicShell {
     version: String,
     shared_group: CommandGroup,
     cli_group: CommandGroup,
-    #[allow(dead_code)] // used by future REPL mode
     shell_group: CommandGroup,
     vfs_lookup: Option<VfsLookup>,
     vfs: Mutex<Option<Box<dyn Vfs>>>,
     init_tracing: bool,
+    /// Set by the `exit` command; ends the interactive prompt.
+    exit_requested: AtomicBool,
 }
 
 /// DSL for registering subcommands, arguments, and handlers
@@ -167,13 +175,16 @@ macro_rules! add_sh {
 
 #[derive(Subcommand)]
 enum BasicCliCommands {
+    /// Start the interactive shell
     Shell,
 }
 
-fn handle_basic_cli_command(_sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
+fn handle_basic_cli_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match BasicCliCommands::from_arg_matches(matches) {
         Ok(BasicCliCommands::Shell) => {
-            die!("command 'shell' not implemented");
+            let interactive = std::io::stdin().is_terminal();
+            let mut src = StdinSource::new(std::io::BufReader::new(std::io::stdin()), interactive);
+            sh.run_repl(&mut src, interactive)
         }
         Err(_) => Err(ShellError::CommandNotFound),
     }
@@ -192,18 +203,23 @@ struct BasicCliArgs {
 
 #[derive(Subcommand)]
 enum BasicShellCommands {
+    /// Leave the interactive shell
     Exit,
 }
 
-fn handle_basic_shell_command(_sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
+fn handle_basic_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match BasicShellCommands::from_arg_matches(matches) {
-        Ok(BasicShellCommands::Exit) => HANDLER_SUCCESS,
+        Ok(BasicShellCommands::Exit) => {
+            sh.exit_requested.store(true, Ordering::SeqCst);
+            HANDLER_SUCCESS
+        }
         Err(_) => Err(ShellError::CommandNotFound),
     }
 }
 
 #[derive(Subcommand)]
 enum BasicSharedCommands {
+    /// Print the version
     Version,
 }
 
@@ -219,6 +235,7 @@ fn handle_basic_shared_command(sh: &BasicShell, matches: &ArgMatches) -> Handler
 
 #[derive(Subcommand)]
 enum VfsSharedCommands {
+    /// Print the current directory
     Pwd,
 }
 
@@ -290,6 +307,7 @@ impl BasicShell {
                 vfs_lookup,
                 vfs: Mutex::new(None),
                 init_tracing,
+                exit_requested: AtomicBool::new(false),
             }
         })
     }
@@ -303,7 +321,6 @@ impl BasicShell {
     }
 
     /// The prompt's `Command`: shared plus prompt-only args and subcommands.
-    #[allow(dead_code)] // used by the REPL loop (next commit)
     fn build_shell_cmd(&self) -> Command {
         let cmd = Command::new(self.name.clone())
             .no_binary_name(true)
@@ -324,6 +341,52 @@ impl BasicShell {
             }
         }
         cmd
+    }
+
+    /// Run the interactive prompt: read lines from `src` and run each as a
+    /// shared or prompt-only command, until `exit` or end of input.
+    ///
+    /// Returns success, or exit code 1 when `interactive` is false and a
+    /// line failed, so scripts piped into the prompt notice errors.
+    fn run_repl(&self, src: &mut dyn LineSource, interactive: bool) -> HandlerResult {
+        self.exit_requested.store(false, Ordering::SeqCst);
+        // Built once and reused for every line.
+        let mut cmd = self.build_shell_cmd();
+        let prompt = format!("{}> ", self.name);
+
+        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, |words| {
+            let matches = match cmd.try_get_matches_from_mut(words) {
+                Ok(m) => m,
+                Err(e) => {
+                    return Ok(match e.kind() {
+                        ErrorKind::DisplayHelp
+                        | ErrorKind::DisplayVersion
+                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                            print!("{e}");
+                            LoopStep::Continue
+                        }
+                        _ => {
+                            eprint!("{}", e.render());
+                            LoopStep::Failed
+                        }
+                    });
+                }
+            };
+            let code = self.dispatch(&[&self.shell_group, &self.shared_group], &matches)?;
+            if self.exit_requested.load(Ordering::SeqCst) {
+                Ok(LoopStep::Exit)
+            } else if code == ExitCode::SUCCESS {
+                Ok(LoopStep::Continue)
+            } else {
+                Ok(LoopStep::Failed)
+            }
+        })?;
+
+        if all_ok || interactive {
+            HANDLER_SUCCESS
+        } else {
+            Ok(ExitCode::from(1))
+        }
     }
 
     /// Run the handlers of `groups` in order until one claims the command.
@@ -559,6 +622,8 @@ impl ShellConfig {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::die;
+    use crate::repl::StdinSource;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -646,16 +711,115 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn builtin_shell_returns_not_implemented() {
-        let sh = config("test-shell").build();
-        let result = sh.run_args(&[os("test-shell"), os("shell")]);
-        match result {
-            Err(ShellError::Fatal(msg)) => {
-                assert!(msg.contains("not implemented"), "unexpected: {msg}");
+    // -- Interactive prompt ------------------------------------------------
+
+    fn repl(sh: &BasicShell, script: &str, interactive: bool) -> HandlerResult {
+        let mut src = StdinSource::new(std::io::Cursor::new(script.as_bytes().to_vec()), false);
+        sh.run_repl(&mut src, interactive)
+    }
+
+    #[derive(Subcommand)]
+    enum PingCmds {
+        Ping,
+    }
+
+    fn counting_shell(
+        greets: &'static AtomicUsize,
+        pings: &'static AtomicUsize,
+    ) -> Arc<BasicShell> {
+        let greet: Handler = Arc::new(move |_, m| match SharedTestCmds::from_arg_matches(m) {
+            Ok(SharedTestCmds::Greet) => {
+                greets.fetch_add(1, Ordering::SeqCst);
+                HANDLER_SUCCESS
             }
-            other => panic!("expected Fatal error, got: {other:?}"),
-        }
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        let ping: Handler = Arc::new(move |_, m| match PingCmds::from_arg_matches(m) {
+            Ok(PingCmds::Ping) => {
+                pings.fetch_add(1, Ordering::SeqCst);
+                HANDLER_SUCCESS
+            }
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        build_basic_shell(
+            config("repl")
+                .no_init_tracing()
+                .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+                .shared_handler(greet)
+                .shell_cmds(Arc::new(PingCmds::augment_subcommands))
+                .shell_handler(ping),
+        )
+    }
+
+    #[test]
+    fn repl_runs_shared_and_shell_commands() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "greet\nping\nversion\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+        assert_eq!(P.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_rejects_cli_only_commands() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "shell\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::from(1));
+    }
+
+    #[test]
+    fn repl_exit_stops_reading() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "exit\ngreet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 0);
+        // A second session starts fresh, not already exited.
+        repl(&sh, "greet\n", false).expect("repl failed");
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_failure_sets_exit_code_when_not_interactive() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "nope\ngreet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+        let code = repl(&sh, "nope\ngreet\n", true).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn repl_help_continues() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "help\ngreet --help\ngreet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_handler_error_continues() {
+        let failing: Handler = Arc::new(|_, m| match SharedTestCmds::from_arg_matches(m) {
+            Ok(SharedTestCmds::Greet) => Err(ShellError::Fatal("nope".into())),
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        let sh = build_basic_shell(
+            config("replerr")
+                .no_init_tracing()
+                .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+                .shared_handler(failing),
+        );
+        let code = repl(&sh, "greet\nversion\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::from(1));
     }
 
     #[test]

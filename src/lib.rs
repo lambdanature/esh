@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 mod parse;
+mod repl;
 mod shell;
 mod util;
 

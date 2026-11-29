@@ -138,12 +138,32 @@ fn version_flag_shows_version() {
 // -- shell subcommand ------------------------------------------------------
 
 #[test]
-fn shell_subcommand_exits_with_error() {
+fn shell_runs_piped_commands() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("version\npwd\nexit\nversion --bogus\n")
         .assert()
-        .failure();
+        .success()
+        // pwd prints the VFS's own cwd, which starts at its root
+        .stdout(predicate::str::contains(env!("CARGO_PKG_NAME")))
+        .stdout(predicate::str::contains("\n/\n"));
+}
+
+#[test]
+fn shell_eof_exits_cleanly() {
+    esh().arg("shell").write_stdin("").assert().success();
+}
+
+#[test]
+fn shell_bad_command_fails_script() {
+    esh()
+        .arg("shell")
+        .write_stdin("nope\nversion\n")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("nope"));
 }
 
 // -- combined flags and commands -------------------------------------------
