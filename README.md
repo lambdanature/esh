@@ -142,8 +142,9 @@ method is built in, users choose with `mytool shell --line-editor
 <stdin|rustyline|reedline>` or the `<NAME>_LINE_EDITOR` environment variable
 (e.g. `MYTOOL_LINE_EDITOR`); the flag wins.
 
-When stdin is not a terminal, the prompt reads plain stdin without printing a
-prompt, so you can run a file of commands. The exit code is 1 if any line failed:
+When stdin is not a terminal, the prompt always reads plain stdin without
+printing a prompt (`--line-editor` and the variable are ignored), so you can run
+a file of commands. The exit code is 1 if any line failed:
 
 ```bash
 mytool shell < commands.txt

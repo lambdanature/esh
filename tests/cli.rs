@@ -212,6 +212,21 @@ fn shell_line_editor_bad_env_var_fails() {
 }
 
 #[test]
+fn piped_input_ignores_editor_env_var() {
+    // Piped input always uses the bounded stdin reader, so a bad line is
+    // rejected and the next one still runs.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env("ESH_LINE_EDITOR", "rustyline")
+        .write_stdin(b"\xff\nversion\n".to_vec())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("not valid UTF-8"));
+}
+
+#[test]
 fn shell_line_editor_unknown_fails() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()

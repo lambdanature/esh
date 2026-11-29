@@ -836,9 +836,25 @@ mod tests {
     }
 
     #[test]
+    fn repl_die_ends_the_shell() {
+        let dying: Handler = Arc::new(|_, m| match SharedTestCmds::from_arg_matches(m) {
+            Ok(SharedTestCmds::Greet) => die!("bye"),
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        let sh = build_basic_shell(
+            config("repldie")
+                .no_init_tracing()
+                .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+                .shared_handler(dying),
+        );
+        let res = repl(&sh, "greet\nversion\n", false);
+        assert!(matches!(res, Err(ShellError::Fatal(_))), "{res:?}");
+    }
+
+    #[test]
     fn repl_handler_error_continues() {
         let failing: Handler = Arc::new(|_, m| match SharedTestCmds::from_arg_matches(m) {
-            Ok(SharedTestCmds::Greet) => Err(ShellError::Fatal("nope".into())),
+            Ok(SharedTestCmds::Greet) => Err(ShellError::Internal("nope".into())),
             Err(_) => Err(ShellError::CommandNotFound),
         });
         let sh = build_basic_shell(

@@ -33,12 +33,16 @@ command from argv. This adds the prompt.
   top-level flags. Only the compiled-in methods are accepted. The env var is
   `<NAME>_LINE_EDITOR`, `<NAME>` from `make_env_ident(shell name)`. The flag
   wins over the env var. The flag only exists when an editor feature is on.
-- **Default choice:** stdin when stdin is not a terminal (pipe, file).
-  Otherwise rustyline, then reedline, then stdin, whichever is compiled in.
-  An explicit flag or env var always wins.
+- **Default choice:** stdin when stdin is not a terminal (pipe, file),
+  always, even if the flag or env var names an editor (only the stdin
+  reader bounds line length and rejects bad UTF-8 per line; changed after
+  review). On a terminal the flag or env var wins, else rustyline, then
+  reedline, then stdin, whichever is compiled in.
 - **Non-terminal input** has no prompt and no editor, so
   `mytool shell < commands.txt` runs a file of commands. That is also how
   the tests drive the loop.
+- **`die!`** in a handler ends the prompt with that error, as on the command
+  line (changed after review).
 - **Errors:** a failing command prints `<name>: <error>` to stderr and the
   loop goes on. clap usage errors and `help` print clap's text and go on.
   The prompt's exit code is success, except with non-terminal input, where

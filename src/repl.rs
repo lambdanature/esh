@@ -159,17 +159,20 @@ impl InputMethod {
     }
 }
 
-/// Pick the input method: an explicit choice wins; piped input uses stdin;
-/// a terminal gets the best editor compiled in.
+/// Pick the input method. Piped input always uses stdin: only that reader
+/// bounds line length and rejects bad UTF-8 line by line, and the editors
+/// need a terminal anyway. On a terminal an explicit choice wins, else the
+/// best editor compiled in.
 pub fn choose_input(explicit: Option<InputMethod>, stdin_is_terminal: bool) -> InputMethod {
-    match explicit {
-        Some(m) => m,
-        None if !stdin_is_terminal => InputMethod::Stdin,
-        None => InputMethod::PREFERRED
-            .first()
-            .copied()
-            .unwrap_or(InputMethod::Stdin),
+    if !stdin_is_terminal {
+        if let Some(m) = explicit.filter(|m| *m != InputMethod::Stdin) {
+            tracing::debug!("stdin is not a terminal, ignoring line editor {}", m.name());
+        }
+        return InputMethod::Stdin;
     }
+    explicit
+        .or_else(|| InputMethod::PREFERRED.first().copied())
+        .unwrap_or(InputMethod::Stdin)
 }
 
 /// Open a [`LineSource`] for `method`. `interactive` controls whether plain
@@ -307,11 +310,13 @@ mod editors {
 /// until end of input or [`LoopStep::Exit`].
 ///
 /// Bad lines and failing commands are reported on stderr as `<name>: <error>`
-/// and the loop goes on. Returns `Ok(true)` if every line succeeded.
+/// and the loop goes on, except [`ShellError::Fatal`] (from `die!`), which
+/// ends it. Returns `Ok(true)` if every line succeeded.
 ///
 /// # Errors
 ///
-/// Returns the source's error if it can no longer read (not for a single bad line).
+/// Returns the source's error if it can no longer read (not for a single bad
+/// line), or a handler's [`ShellError::Fatal`].
 pub fn run_loop(
     src: &mut dyn LineSource,
     prompt: &str,
@@ -350,6 +355,8 @@ pub fn run_loop(
             Ok(LoopStep::Continue) => {}
             Ok(LoopStep::Failed) => all_ok = false,
             Ok(LoopStep::Exit) => return Ok(all_ok),
+            // die!() in a handler ends the shell, as it does on the command line
+            Err(e @ ShellError::Fatal(_)) => return Err(e),
             Err(e) => {
                 eprintln!("{name}: {e}");
                 all_ok = false;
@@ -502,16 +509,32 @@ mod tests {
     // -- Input method choice ----------------------------------------------
 
     #[test]
-    fn choose_explicit_wins() {
+    fn choose_explicit_wins_on_terminal() {
         assert_eq!(
             choose_input(Some(InputMethod::Stdin), true),
             InputMethod::Stdin
         );
-        #[cfg(feature = "rustyline")]
+    }
+
+    #[test]
+    #[cfg(feature = "rustyline")]
+    fn choose_non_terminal_ignores_explicit_editor() {
         assert_eq!(
             choose_input(Some(InputMethod::Rustyline), false),
-            InputMethod::Rustyline
+            InputMethod::Stdin
         );
+    }
+
+    #[test]
+    fn loop_stops_on_fatal_error() {
+        let mut src = VecSource::lines(&["die", "x"]);
+        let mut calls = 0;
+        let res = run_loop(&mut src, "t> ", "t", |_| {
+            calls += 1;
+            Err(ShellError::Fatal("bye".into()))
+        });
+        assert!(matches!(res, Err(ShellError::Fatal(_))));
+        assert_eq!(calls, 1);
     }
 
     #[test]
