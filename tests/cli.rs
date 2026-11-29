@@ -201,11 +201,17 @@ fn quit_is_not_a_command_line_command() {
 
 #[test]
 fn broken_input_prints_a_clean_error() {
-    // Reading from a file opened only for writing fails with an I/O error on
-    // every platform, which ends the prompt.
+    // Reading stdin fails with an I/O error, which ends the prompt. On Unix,
+    // stdin is a directory (EISDIR). Windows can't open a directory as a
+    // file, so there stdin is a file opened only for writing. (That doesn't
+    // work on Unix: Rust reads EBADF on stdin as end of input.)
     use assert_cmd::assert::OutputAssertExt;
     let dir = tempfile::tempdir().expect("failed to create tempdir");
-    let stdin = std::fs::File::create(dir.path().join("write-only")).unwrap();
+    let stdin = if cfg!(windows) {
+        std::fs::File::create(dir.path().join("write-only")).unwrap()
+    } else {
+        std::fs::File::open(dir.path()).unwrap()
+    };
     std::process::Command::new(env!("CARGO_BIN_EXE_esh"))
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
         .stdin(stdin)
