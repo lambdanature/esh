@@ -810,7 +810,8 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(G.load(Ordering::SeqCst), 0);
         // A second session starts fresh, not already exited.
-        repl(&sh, "greet\n", false).expect("repl failed");
+        let code = repl(&sh, "greet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(G.load(Ordering::SeqCst), 1);
     }
 
