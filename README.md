@@ -25,7 +25,7 @@ crate -- it defines a `Vfs` trait that consumers implement.
 - **`shell`** -- The core framework. `ShellConfig` is a builder that registers
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
-  `.run()`'d. Built-in commands: `version` and (when a VFS is configured)
+  `.run_main()`'d from `main()`. Built-in commands: `version` and (when a VFS is configured)
   `pwd` everywhere, `shell` on the command line, `exit` (or `quit`), `alias` and
   `unalias` at the prompt.
 - **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
@@ -103,17 +103,20 @@ let arg = shell_parse_arg(r"\x48\x65\x6c\x6c\x6f")?;
 Use the `ShellConfig` builder to register your own arguments, subcommands, and handlers:
 
 ```rust
-use std::sync::Arc;
-use esh::{shell_config, Shell};
+use esh::prelude::*;
 
-let cfg = shell_config!()
-    .cli_args(Arc::new(MyArgs::augment_args))
-    .shared_cmds(Arc::new(MyCommands::augment_subcommands))
-    .shared_handler(Arc::new(my_handler));
-
-let sh = cfg.build();
-sh.run();
+fn main() -> ExitCode {
+    shell_config!()
+        .cli_args(Arc::new(MyArgs::augment_args))
+        .shared_cmds(Arc::new(MyCommands::augment_subcommands))
+        .shared_handler(Arc::new(my_handler))
+        .build()
+        .run_main()
+}
 ```
+
+`run_main()` prints an error as one line, `mytool: <message>`, and exits
+with 1. Use `run()` instead to handle the `Result` yourself.
 
 Each builder method comes in three flavours, by where the command is available:
 
