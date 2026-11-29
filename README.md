@@ -29,10 +29,12 @@ crate -- it defines a `Vfs` trait that consumers implement.
   `pwd` everywhere, `shell` on the command line, `exit` (or `quit`), `alias` and
   `unalias` at the prompt.
 - **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
-  into words honoring single quotes, double quotes, backslash escapes, `#`
-  comments, and line continuations. `shell_parse_arg()` processes escape
-  sequences in a single argument. Supported escapes include `\n`, `\t`, `\xHH`
-  (hex bytes), `\u{H..H}` (Unicode scalars), and `\0ooo` (octal).
+  into words honoring single quotes, double quotes, backslashes, `#`
+  comments, and line continuations. Escape sequences work inside double
+  quotes; `shell_parse_arg()` applies them to a whole string. Supported
+  escapes include `\n`, `\t`, `\xHH` (hex bytes), `\u{H..H}` (Unicode
+  scalars), and `\0ooo` (octal). Command-line arguments are used as the
+  calling shell passes them, without escape processing.
 - **`util`** -- Logging initialization via `tracing` + `tracing-subscriber` with
   `ENV_FILTER` support, the `die!` macro for fatal exits, and `pluralize!` for
   simple English pluralization.
@@ -79,12 +81,12 @@ The parser in `parse.rs` follows POSIX shell quoting conventions:
 |---|---|
 | `word` | Plain word, split on whitespace |
 | `'...'` | Single-quoted literal (no escape processing) |
-| `"..."` | Double-quoted (backslash escapes active) |
-| `\ ` | Escaped space (joins words) |
-| `\n`, `\t`, ... | Standard C escapes |
-| `\xHH` | Hex byte (1-2 digits) |
-| `\u{H..H}` | Unicode scalar (1-6 hex digits) |
-| `\0ooo` | Octal byte (up to 3 digits) |
+| `"..."` | Double-quoted (escape sequences below are active) |
+| `\X` (unquoted) | The character `X` itself: `\ ` joins words, `\n` is `n` |
+| `"\n"`, `"\t"`, ... | Standard C escapes |
+| `"\xHH"` | Hex byte (1-2 digits) |
+| `"\u{H..H}"` | Unicode scalar (1-6 hex digits) |
+| `"\0ooo"` | Octal byte (up to 3 digits) |
 | `# comment` | Line comment (only at word boundary) |
 | `\` + newline | Line continuation |
 
@@ -163,9 +165,7 @@ and may reuse the name of the command it wraps (`alias ls='ls -F'`): an alias is
 never expanded inside its own expansion, so aliases can't loop.
 
 To run a command an alias has replaced, quote any part of its name:
-`'ls'`, `"ls"` or `l's'` run `ls` itself, as in bash and zsh. A backslash works
-too (`\ls`), but only for names whose first letter isn't an escape character:
-`\version` is a vertical tab followed by `ersion`, so quotes are the safer choice.
+`'ls'`, `"ls"`, `l's'` or `\ls` run `ls` itself, as in bash and zsh.
 
 Programs can ship aliases of their own:
 

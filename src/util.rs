@@ -19,7 +19,7 @@ use crate::ShellError;
 pub fn get_cmd_basename(fallback: impl Into<String>) -> &'static String {
     static BASENAME: OnceLock<String> = OnceLock::new();
     BASENAME.get_or_init(|| {
-        if let Some(arg0) = std::env::args().next() {
+        if let Some(arg0) = std::env::args_os().next() {
             if let Some(basename) = std::path::Path::new(&arg0).file_name() {
                 return strip_exe_suffix(&basename.to_string_lossy()).to_owned();
             }

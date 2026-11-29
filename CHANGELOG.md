@@ -18,6 +18,9 @@
 - Built-in commands now have help texts.
 - `die!()` no longer logs its message at error level; `run_main()` prints it once (#28).
 - `quit` works as another name for `exit` at the prompt (#30).
+- **Backslashes outside quotes now work as in POSIX shells**: `\X` is just `X`, so `\version` is `version` and `a\tb` is `atb`. Escape sequences such as `\t`, `\x41` and `\u{1f980}` now only work inside double quotes (`"a\tb"`) and in `shell_parse_arg`. **Breaking** if you relied on unquoted escapes (#4).
+- **Command-line arguments are no longer escape-processed.** `Shell::run` passed every argument through `shell_parse_arg`, so `'a\tb'` reached handlers with a tab in it. Arguments are now used exactly as the calling shell passes them (#4).
+- **No panic on arguments that aren't valid UTF-8.** `Shell::run` and `get_cmd_basename` now read them with `std::env::args_os`; clap reports such an argument as a usage error (#12).
 
 ### Dependencies
 
