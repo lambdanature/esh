@@ -593,29 +593,22 @@ mod tests {
         ));
     }
 
-    // Tests run without a terminal: the editors must still start, and must
-    // fail or end cleanly instead of hanging or panicking.
+    // Editors are only opened on a terminal (choose_input), so these just
+    // check that they start; reading would wait on the console (on Windows
+    // even with stdin redirected).
 
     #[test]
     #[cfg(feature = "rustyline")]
-    fn rustyline_without_terminal_does_not_panic() {
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            return; // would wait for a person to type
-        }
+    fn rustyline_source_starts() {
         let mut src = open_source(InputMethod::Rustyline, false).expect("rustyline");
         src.add_history("version");
-        let _ = src.read_line("t> ");
     }
 
     #[test]
     #[cfg(feature = "reedline")]
-    fn reedline_without_terminal_does_not_panic() {
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            return; // would wait for a person to type
-        }
+    fn reedline_source_starts() {
         let mut src = open_source(InputMethod::Reedline, false).expect("reedline");
         src.add_history("version");
-        let _ = src.read_line("t> ");
     }
 
     fn read_all(input: &[u8]) -> Vec<Result<String, String>> {
