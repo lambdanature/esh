@@ -30,7 +30,7 @@ mod util;
 pub mod prelude;
 
 pub use parse::{
-    shell_parse_arg, shell_parse_arg_bytes, shell_parse_line, shell_parse_line_bytes,
+    shell_parse_arg, shell_parse_arg_bytes, shell_parse_line, shell_parse_line_bytes, Quoting,
     ShellParseError,
 };
 pub use path_style::PathStyle;

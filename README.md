@@ -28,13 +28,13 @@ crate -- it defines a `Vfs` trait that consumers implement.
   `.run_main()`'d from `main()`. Built-in commands: `version` and (when a VFS is configured)
   `pwd` everywhere, `shell` on the command line, `exit` (or `quit`), `alias` and
   `unalias` at the prompt.
-- **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
-  into words honoring single quotes, double quotes, backslashes, `#`
-  comments, and line continuations. Escape sequences work inside double
-  quotes; `shell_parse_arg()` applies them to a whole string. Supported
-  escapes include `\n`, `\t`, `\xHH` (hex bytes), `\u{H..H}` (Unicode
-  scalars), and `\0ooo` (octal). Command-line arguments are used as the
-  calling shell passes them, without escape processing.
+- **`parse`** -- The shell parser for lines typed at the prompt, with quoting
+  rules like bash/zsh (`Quoting::Posix`) or PowerShell (`Quoting::PowerShell`),
+  picked by platform or with `ShellConfig::quoting`. `shell_parse_line()`
+  splits a string with the POSIX rules; `shell_parse_arg()` applies C-style
+  escapes (`\n`, `\t`, `\xHH`, `\u{H..H}`, `\0ooo`) to a whole string.
+  Command-line arguments are used as the calling shell passes them, without
+  escape processing.
 - **`util`** -- Logging initialization via `tracing` + `tracing-subscriber` with
   `ENV_FILTER` support, the `die!` macro for fatal exits, and `pluralize!` for
   simple English pluralization.
@@ -80,26 +80,36 @@ ESH_PATH_STYLE=posix esh -p . pwd
 
 ## Shell Parser
 
-The parser in `parse.rs` follows POSIX shell quoting conventions:
-
-| Syntax | Behavior |
-|---|---|
-| `word` | Plain word, split on whitespace |
-| `'...'` | Single-quoted literal (no escape processing) |
-| `"..."` | Double-quoted (escape sequences below are active) |
-| `\X` (unquoted) | The character `X` itself: `\ ` joins words, `\n` is `n` |
-| `"\n"`, `"\t"`, ... | Standard C escapes |
-| `"\xHH"` | Hex byte (1-2 digits) |
-| `"\u{H..H}"` | Unicode scalar (1-6 hex digits) |
-| `"\0ooo"` | Octal byte (up to 3 digits) |
-| `# comment` | Line comment (only at word boundary) |
-| `\` + newline | Line continuation |
+Lines typed at the prompt, and alias bodies, are split into words with the
+quoting rules of the shell users most likely know: bash/zsh on Linux and macOS,
+PowerShell on Windows. A program can pick the rules itself:
 
 ```rust
-use esh::{shell_parse_line, shell_parse_arg};
+let cfg = shell_config!().quoting(Quoting::Posix); // or Quoting::PowerShell
+```
+
+| Syntax | POSIX (bash, zsh) | PowerShell |
+|---|---|---|
+| `word` | Plain word, split on whitespace | Same |
+| `'...'` | Literal, no escapes | Literal; `''` is one `'` |
+| `"..."` | Only `\"` `\\` `\$` `` \` `` are escapes; `"a\tb"` stays `a\tb` | Backtick escapes; `""` is one `"` |
+| `$'...'` | C escapes: `\n` `\t` `\xHH` `\u{H..H}` `\0ooo` ... | Not special |
+| `\X` unquoted | The character `X`: `\ ` joins words, `C:\Users` is `C:Users` | `\` is ordinary: `C:\Users` stays |
+| `` `X `` | Ordinary character | Escape: `` `n `` `` `t `` `` `0 `` `` `u{H..H} `` ...; other `` `X `` is `X` |
+| `# comment` | Comment, only at the start of a word | Same |
+| Escape + newline | `\` + newline joins lines | `` ` `` + newline joins lines |
+
+With both rules, parts written next to each other form one word: `a"b c"d`
+is `ab cd`. (PowerShell itself would split `'a'b` into two words; esh doesn't.)
+
+```rust
+use esh::{shell_parse_line, shell_parse_arg, Quoting};
 
 let words = shell_parse_line(r#"echo "hello world" foo\ bar"#)?;
 // => ["echo", "hello world", "foo bar"]
+
+let words = Quoting::PowerShell.split(r"cd C:\Users 'it''s'")?;
+// => ["cd", "C:\\Users", "it's"]
 
 let arg = shell_parse_arg(r"\x48\x65\x6c\x6c\x6f")?;
 // => "Hello"
@@ -169,8 +179,9 @@ them. Only the first word of a line is expanded. An alias may use other aliases
 and may reuse the name of the command it wraps (`alias ls='ls -F'`): an alias is
 never expanded inside its own expansion, so aliases can't loop.
 
-To run a command an alias has replaced, quote any part of its name:
-`'ls'`, `"ls"`, `l's'` or `\ls` run `ls` itself, as in bash and zsh.
+To run a command an alias has replaced, quote or escape any part of its name:
+`'ls'`, `"ls"`, `l's'` or `\ls` (`` `ls `` with PowerShell rules) run `ls` itself,
+as in bash and zsh.
 
 Programs can ship aliases of their own:
 
@@ -220,15 +231,14 @@ e.g. `pwd`.
 esh is tested on Linux, macOS and Windows in CI. On Windows:
 
 - Command-line arguments and words parsed at the prompt must be valid
-  Unicode. Escapes that produce other bytes, such as `"\xFF"`, are an
+  Unicode. Escapes that produce other bytes, such as `$'\xFF'`, are an
   `InvalidUtf8` error there; on Unix they pass through as raw bytes.
 - VFS paths are shown with `\` as the separator by default (see
   [Path style](#path-style)).
-- At the prompt a backslash outside quotes is still an escape, so type
-  Windows paths in single quotes (`'\a\b'`), double the backslashes
-  (`\\a\\b`) or use `/`, which the Windows path style also accepts.
-  Quoting rules that match PowerShell are planned
-  ([#46](https://github.com/lambdanature/esh/issues/46)).
+- The prompt follows PowerShell's quoting rules (see
+  [Shell Parser](#shell-parser)): `\` is an ordinary character, so
+  Windows paths like `C:\Users\me` can be typed as they are, and the
+  escape character is the backtick.
 
 ### Path style
 

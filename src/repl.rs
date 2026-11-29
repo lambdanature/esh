@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, Read, Write};
 
-use crate::parse::CommandLine;
+use crate::parse::{CommandLine, Quoting};
 use crate::shell::ShellError;
 
 /// Longest line the prompt accepts, in bytes (without the newline).
@@ -324,6 +324,7 @@ pub fn run_loop(
     src: &mut dyn LineSource,
     prompt: &str,
     name: &str,
+    quoting: Quoting,
     mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
 ) -> Result<bool, ShellError> {
     let mut all_ok = true;
@@ -342,7 +343,7 @@ pub fn run_loop(
             src.add_history(&line);
         }
 
-        let cmd_line = match crate::parse::parse_command_line(&line) {
+        let cmd_line = match crate::parse::parse_command_line(&line, quoting) {
             Ok(cmd_line) => cmd_line,
             Err(e) => {
                 eprintln!("{name}: {e}");
@@ -398,7 +399,7 @@ mod tests {
     fn loop_dispatches_each_line() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a b", "c 'd e'"]);
-        let ok = run_loop(&mut src, "t> ", "t", |l| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
             seen.push(words(&l.words));
             Ok(LoopStep::Continue)
         });
@@ -410,7 +411,7 @@ mod tests {
     fn loop_skips_blank_and_comment_lines() {
         let mut calls = 0;
         let mut src = VecSource::lines(&["", "   ", "# just a comment", "x"]);
-        let ok = run_loop(&mut src, "t> ", "t", |_| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -422,7 +423,7 @@ mod tests {
     fn loop_stops_on_exit() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a", "exit", "b"]);
-        let ok = run_loop(&mut src, "t> ", "t", |l| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
             let w = words(&l.words);
             let step = if w == ["exit"] {
                 LoopStep::Exit
@@ -440,7 +441,7 @@ mod tests {
     fn loop_continues_after_error() {
         let mut calls = 0;
         let mut src = VecSource::lines(&["bad", "good"]);
-        let ok = run_loop(&mut src, "t> ", "t", |l| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
             calls += 1;
             if words(&l.words) == ["bad"] {
                 Err(ShellError::Internal("boom".into()))
@@ -456,7 +457,7 @@ mod tests {
     fn loop_failed_step_marks_failure() {
         let mut src = VecSource::lines(&["x", "y"]);
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", |_| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Ok(if calls == 1 {
                 LoopStep::Failed
@@ -475,7 +476,7 @@ mod tests {
             Ok(Some("x".to_string())),
         ]));
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", |_| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -490,7 +491,7 @@ mod tests {
             Ok(Some("x".to_string())),
         ]));
         let mut calls = 0;
-        let res = run_loop(&mut src, "t> ", "t", |_| {
+        let res = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -502,7 +503,7 @@ mod tests {
     fn loop_reports_parse_error() {
         let mut src = VecSource::lines(&["unterminated '", "x"]);
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", |_| {
+        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -533,7 +534,7 @@ mod tests {
     fn loop_stops_on_fatal_error() {
         let mut src = VecSource::lines(&["die", "x"]);
         let mut calls = 0;
-        let res = run_loop(&mut src, "t> ", "t", |_| {
+        let res = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
             calls += 1;
             Err(ShellError::Fatal("bye".into()))
         });

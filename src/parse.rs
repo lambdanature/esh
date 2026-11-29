@@ -16,6 +16,9 @@ pub enum ShellParseError {
     /// Input ends with a lone backslash.
     #[error("trailing backslash")]
     TrailingBackslash,
+    /// Input ends with a lone backtick ([`Quoting::PowerShell`]).
+    #[error("trailing backtick")]
+    TrailingBacktick,
     /// A `\xNN` sequence is malformed or incomplete.
     #[error("invalid \\x hex escape sequence")]
     InvalidHexEscape,
@@ -30,7 +33,110 @@ pub enum ShellParseError {
     InvalidUtf8,
 }
 
-/// Parse a single string using double-quote escape rules, returning an
+/// Which shell's quoting rules the prompt follows.
+///
+/// People type at the prompt from habit, so the default matches the shell
+/// they most likely use: [`Posix`](Self::Posix) (bash, zsh) on Linux and
+/// macOS, [`PowerShell`](Self::PowerShell) on Windows. Programs can pick
+/// other rules with [`ShellConfig::quoting`](crate::ShellConfig::quoting).
+/// The rules apply to lines typed at the prompt and to alias bodies;
+/// command-line arguments are used as the calling shell passes them.
+///
+/// With both rules, words are split on whitespace, an unquoted `#` at the
+/// start of a word begins a comment, and quoted and unquoted parts written
+/// next to each other form one word (`a"b c"d` is `ab cd`).
+///
+/// # Examples
+///
+/// ```
+/// # use esh::{Quoting, ShellParseError};
+/// assert_eq!(Quoting::Posix.split(r"cd C:\Users")?, ["cd", "C:Users"]);
+/// assert_eq!(Quoting::PowerShell.split(r"cd C:\Users")?, ["cd", r"C:\Users"]);
+/// assert_eq!(Quoting::PowerShell.split("say 'it''s' a`tb")?, ["say", "it's", "a\tb"]);
+/// # Ok::<(), ShellParseError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quoting {
+    /// Rules like bash and zsh:
+    ///
+    /// - `'...'`: everything inside is literal.
+    /// - `"..."`: only `\"`, `\\`, `\$` and `` \` `` are escapes, and `\` before a
+    ///   newline joins lines; any other `\X` stays `\X`, so `"a\tb"` is
+    ///   unchanged.
+    /// - `$'...'`: C-style escapes such as `\n`, `\t`, `\x41`, `\0101` and
+    ///   `\u{1f980}` (the full list is at [`shell_parse_line`]).
+    /// - Outside quotes, `\X` is a literal `X`, and `\` before a newline
+    ///   joins lines.
+    Posix,
+    /// Rules like PowerShell:
+    ///
+    /// - `` ` `` (backtick) is the escape character. A backslash is an
+    ///   ordinary character, so `C:\Users` stays as typed.
+    /// - `'...'`: everything inside is literal; `''` stands for one `'`.
+    /// - `"..."`: backtick escapes work; `""` stands for one `"`.
+    /// - Backtick escapes, inside `"..."` and outside quotes: `` `0 `` (NUL),
+    ///   `` `a ``, `` `b ``, `` `e ``, `` `f ``, `` `n ``, `` `r ``, `` `t ``, `` `v `` and
+    ///   `` `u{H..H} `` (a Unicode character); any other `` `X `` is a literal `X`.
+    ///   Outside quotes, a backtick before a newline joins lines.
+    ///
+    /// Unlike PowerShell, `'a'b` is one word, `ab`, as with the POSIX rules.
+    PowerShell,
+}
+
+impl Quoting {
+    /// The usual rules of the platform esh was built for:
+    /// [`PowerShell`](Self::PowerShell) on Windows, [`Posix`](Self::Posix)
+    /// everywhere else.
+    #[must_use]
+    pub const fn native() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        }
+    }
+
+    /// A short name for the rules: `posix` or `powershell`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::PowerShell => "powershell",
+        }
+    }
+
+    /// Split a line into words with these rules, returning [`OsString`]
+    /// values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellParseError`] on unmatched quotes, a trailing escape
+    /// character, or a malformed escape sequence. On Windows, also returns
+    /// [`ShellParseError::InvalidUtf8`] when a word contains bytes that
+    /// cannot be represented as an `OsString` (e.g. `$'\xFF'`).
+    pub fn split(self, input: &str) -> Result<Vec<OsString>, ShellParseError> {
+        to_os_strings(self.split_bytes(input)?)
+    }
+
+    /// Split a line into words with these rules, returning raw bytes, which
+    /// may not be valid UTF-8 (e.g. from `$'\xFF'`).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`split`](Self::split), except for
+    /// [`ShellParseError::InvalidUtf8`].
+    pub fn split_bytes(self, input: &str) -> Result<Vec<Vec<u8>>, ShellParseError> {
+        split_line(input, self).map(|(words, _)| words)
+    }
+}
+
+impl Default for Quoting {
+    fn default() -> Self {
+        Self::native()
+    }
+}
+
+/// Apply the C-style escapes of `$'...'` to a whole string, returning an
 /// [`OsString`].
 ///
 /// This is a thin wrapper around [`shell_parse_arg_bytes`] — see that
@@ -58,16 +164,16 @@ pub fn shell_parse_arg(input: &str) -> Result<OsString, ShellParseError> {
     OsString::from_io_vec(bytes).ok_or(ShellParseError::InvalidUtf8)
 }
 
-/// Parse a single string using double-quote escape rules, returning raw bytes.
+/// Apply the C-style escapes of `$'...'` to a whole string, returning raw
+/// bytes.
 ///
-/// This is the primary byte-level parser. It processes backslash escape
-/// sequences in `input` and returns the raw bytes, which may include
+/// This is the primary byte-level escape parser. It processes backslash
+/// escape sequences in `input` and returns the raw bytes, which may include
 /// non-UTF-8 values such as `\xFF`.
 ///
-/// Unlike [`shell_parse_line_bytes`], double quotes are **not** treated as
-/// delimiters — the entire input is consumed and `"` characters are kept
-/// literally. Unknown `\X` sequences are preserved as `\X` (double-quote
-/// semantics).
+/// Quotes are not delimiters here: the whole input is read as if it were
+/// inside `$'...'`, and quote characters are kept. Unknown `\X` sequences
+/// are preserved as `\X`.
 ///
 /// See [`shell_parse_line`] for the full list of supported escape sequences.
 ///
@@ -98,36 +204,18 @@ pub fn shell_parse_arg_bytes(input: &str) -> Result<Vec<u8>, ShellParseError> {
     Ok(output)
 }
 
-/// Inner double-quote parser that operates on a char iterator.
-///
-/// Appends parsed content to `output`.  Returns `true` if terminated by a
-/// closing `"`, or `false` if the iterator was exhausted.
-fn shell_parse_arg_inner(
-    chars: &mut Peekable<Chars>,
-    output: &mut Vec<u8>,
-) -> Result<bool, ShellParseError> {
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Ok(true),
-            '\\' => parse_backslash_escape(chars, output)?,
-            _ => push_char(output, c),
-        }
-    }
-    Ok(false)
-}
-
-/// Split a string into words using POSIX shell-like parsing rules, returning
+/// Split a string into words using the [`Quoting::Posix`] rules, returning
 /// [`OsString`] values.
 ///
 /// This is a thin wrapper around [`shell_parse_line_bytes`] — see that
 /// function for full documentation on parsing behaviour and supported
-/// escape sequences.
+/// escape sequences. Use [`Quoting::split`] for other rules.
 ///
 /// # Errors
 ///
 /// Returns [`ShellParseError`] on malformed input.  On Windows, also
 /// returns [`ShellParseError::InvalidUtf8`] when a resulting word contains
-/// bytes that cannot be represented as an `OsString` (e.g. `\xFF`).
+/// bytes that cannot be represented as an `OsString` (e.g. `$'\xFF'`).
 ///
 /// # Examples
 ///
@@ -141,34 +229,36 @@ fn shell_parse_arg_inner(
 /// # Ok::<(), ShellParseError>(())
 /// ```
 pub fn shell_parse_line(input: &str) -> Result<Vec<OsString>, ShellParseError> {
-    shell_parse_line_bytes(input)?
-        .into_iter()
-        .map(|w| OsString::from_io_vec(w).ok_or(ShellParseError::InvalidUtf8))
-        .collect()
+    Quoting::Posix.split(input)
 }
 
-/// Split a string into words using POSIX shell-like parsing rules, returning
+/// Split a string into words using the [`Quoting::Posix`] rules, returning
 /// raw byte vectors.
 ///
-/// This is the primary byte-level word splitter. Each word is returned as a
-/// `Vec<u8>` that may contain non-UTF-8 bytes (e.g. from `\xFF` escapes).
+/// Each word is returned as a `Vec<u8>` that may contain non-UTF-8 bytes
+/// (e.g. from `$'\xFF'` escapes). Use [`Quoting::split_bytes`] for other
+/// rules.
 ///
 /// ## Parsing rules
 ///
 /// - **Unquoted words** split on whitespace
 /// - **Single quotes** (`'...'`): everything inside is literal, no escape processing
-/// - **Double quotes** (`"..."`): allows escape sequences; unknown `\X` is kept as `\X`
+/// - **Double quotes** (`"..."`): only `\"`, `\\`, `\$` and `` \` `` are escapes;
+///   any other `\X` is kept as `\X`, as in bash, so `"a\tb"` is unchanged
+/// - **ANSI-C quotes** (`$'...'`): the escape sequences below work
 /// - **Unquoted backslash**: `\X` is a literal `X` for any character, as in
 ///   POSIX shells, so `\n` is `n` and `\ ` is a space inside the word.
-///   Write `"\n"` for a newline.
-/// - **Escape sequences** (inside double quotes, and in [`shell_parse_arg`]):
+///   Write `$'\n'` for a newline.
+/// - **Escape sequences** (inside `$'...'`, and in [`shell_parse_arg`]):
 ///   - `\\`, `\'`, `\"`, `\$`, `` \` ``, `\ ` (literal versions)
 ///   - `\a` (bell), `\b` (backspace), `\e`/`\E` (escape 0x1B), `\f` (form feed),
 ///     `\n` (newline), `\r` (carriage return), `\t` (tab), `\v` (vertical tab)
 ///   - `\0[ooo]` — octal (up to 3 octal digits after the `0`)
 ///   - `\x[HH]` — C-style hex byte (1–2 hex digits)
 ///   - `\u{H..H}` — Rust-style unicode scalar (1–6 hex digits inside braces)
-/// - **`\` + newline** is a line continuation (both characters are discarded)
+///   - any other `\X` is kept as `\X`
+/// - **`\` + newline** is a line continuation (both characters are discarded),
+///   outside quotes and inside double quotes
 /// - **`#` comments** — an unquoted `#` at word start consumes the rest of the line
 ///
 /// # Errors
@@ -180,138 +270,306 @@ pub fn shell_parse_line(input: &str) -> Result<Vec<OsString>, ShellParseError> {
 ///
 /// ```
 /// # use esh::{shell_parse_line_bytes, ShellParseError};
-/// let words = shell_parse_line_bytes(r#""\x41\x42\x43""#)?;
+/// let words = shell_parse_line_bytes(r"$'\x41\x42\x43'")?;
 /// assert_eq!(words, vec![b"ABC".to_vec()]);
 ///
 /// // Outside quotes, a backslash just takes the next character literally.
 /// let words = shell_parse_line_bytes(r"\version")?;
 /// assert_eq!(words, vec![b"version".to_vec()]);
 ///
-/// let words = shell_parse_line_bytes(r#""\xFF""#)?;
+/// // In double quotes, a backslash before an ordinary character stays.
+/// let words = shell_parse_line_bytes(r#""C:\Users""#)?;
+/// assert_eq!(words, vec![br"C:\Users".to_vec()]);
+///
+/// let words = shell_parse_line_bytes(r"$'\xFF'")?;
 /// assert_eq!(words, vec![vec![0xFF]]);
 /// # Ok::<(), ShellParseError>(())
 /// ```
 pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseError> {
-    split_line(input).map(|(words, _)| words)
+    Quoting::Posix.split_bytes(input)
 }
 
 /// A line split into words, ready for alias expansion and dispatch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandLine {
-    /// The words, as [`shell_parse_line`] returns them.
+    /// The words, as [`Quoting::split`] returns them.
     pub words: Vec<OsString>,
     /// Whether any part of the first word was quoted or escaped (`'ll'`,
     /// `"ll"`, `\ll`, `l'l'`). Such a word is never looked up as an alias,
-    /// as in bash and zsh. A line continuation (`\` + newline) doesn't count.
+    /// as in bash and zsh. A line continuation doesn't count.
     pub first_word_quoted: bool,
 }
 
-/// Split a line like [`shell_parse_line`], and also report whether the
+/// Split a line like [`Quoting::split`], and also report whether the
 /// first word was quoted or escaped.
 ///
 /// # Errors
 ///
-/// The same as [`shell_parse_line`].
-pub fn parse_command_line(input: &str) -> Result<CommandLine, ShellParseError> {
-    let (words, first_word_quoted) = split_line(input)?;
-    let words = words
-        .into_iter()
-        .map(|w| OsString::from_io_vec(w).ok_or(ShellParseError::InvalidUtf8))
-        .collect::<Result<_, _>>()?;
+/// The same as [`Quoting::split`].
+pub fn parse_command_line(input: &str, quoting: Quoting) -> Result<CommandLine, ShellParseError> {
+    let (words, first_word_quoted) = split_line(input, quoting)?;
     Ok(CommandLine {
-        words,
+        words: to_os_strings(words)?,
         first_word_quoted,
     })
 }
 
-/// The word splitter behind [`shell_parse_line_bytes`] and
+/// Turn split words into `OsString`s.
+fn to_os_strings(words: Vec<Vec<u8>>) -> Result<Vec<OsString>, ShellParseError> {
+    words
+        .into_iter()
+        .map(|w| OsString::from_io_vec(w).ok_or(ShellParseError::InvalidUtf8))
+        .collect()
+}
+
+/// The word splitter behind [`Quoting::split_bytes`] and
 /// [`parse_command_line`]: the words, and whether any part of the first
 /// word was quoted or escaped.
-fn split_line(input: &str) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
-    enum State {
-        Normal,
-        SingleQuoted,
+fn split_line(input: &str, quoting: Quoting) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
+    match quoting {
+        Quoting::Posix => split_posix(input),
+        Quoting::PowerShell => split_powershell(input),
+    }
+}
+
+/// The words of a line while it is being split.
+struct Words {
+    /// The finished words.
+    done: Vec<Vec<u8>>,
+    /// One buffer, big enough for any word, reused for every word; each
+    /// finished word is copied out at its exact size.
+    current: Vec<u8>,
+    /// Whether `current` holds a word, which may be empty (`''`).
+    in_word: bool,
+    /// Whether any part of `current` was quoted or escaped.
+    word_quoted: bool,
+    first_word_quoted: bool,
+}
+
+impl Words {
+    fn new(input: &str) -> Self {
+        Self {
+            done: Vec::new(),
+            current: Vec::with_capacity(input.len()),
+            in_word: false,
+            word_quoted: false,
+            first_word_quoted: false,
+        }
     }
 
-    let mut words: Vec<Vec<u8>> = Vec::new();
-    // One buffer, big enough for any word, reused for every word; each
-    // finished word is copied out at its exact size.
-    let mut current: Vec<u8> = Vec::with_capacity(input.len());
-    let mut in_word = false;
-    // Whether any part of `current` was quoted or escaped.
-    let mut word_quoted = false;
-    let mut first_word_quoted = false;
+    /// Add an unquoted character to the current word.
+    fn push(&mut self, c: char) {
+        self.in_word = true;
+        push_char(&mut self.current, c);
+    }
+
+    /// Start or go on with a word that has a quoted or escaped part, and
+    /// return the buffer that part goes into.
+    const fn quoted(&mut self) -> &mut Vec<u8> {
+        self.in_word = true;
+        self.word_quoted = true;
+        &mut self.current
+    }
+
+    /// End the current word, if there is one.
+    fn end(&mut self) {
+        if self.in_word {
+            if self.done.is_empty() {
+                self.first_word_quoted = self.word_quoted;
+            }
+            self.done.push(self.current.clone());
+            self.current.clear();
+            self.in_word = false;
+            self.word_quoted = false;
+        }
+    }
+
+    /// The words, and whether the first was quoted or escaped.
+    fn finish(mut self) -> (Vec<Vec<u8>>, bool) {
+        self.end();
+        (self.done, self.first_word_quoted)
+    }
+}
+
+/// Split a line with the [`Quoting::Posix`] rules.
+fn split_posix(input: &str) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
+    let mut w = Words::new(input);
     let mut chars = input.chars().peekable();
-    let mut state = State::Normal;
-
     while let Some(c) = chars.next() {
-        match state {
-            State::Normal => match c {
-                ' ' | '\t' | '\n' | '\r' => {
-                    if in_word {
-                        if words.is_empty() {
-                            first_word_quoted = word_quoted;
-                        }
-                        words.push(current.clone());
-                        current.clear();
-                        in_word = false;
-                        word_quoted = false;
-                    }
-                }
-                '\'' => {
-                    in_word = true;
-                    word_quoted = true;
-                    state = State::SingleQuoted;
-                }
-                '"' => {
-                    in_word = true;
-                    word_quoted = true;
-                    if !shell_parse_arg_inner(&mut chars, &mut current)? {
-                        return Err(ShellParseError::UnmatchedDoubleQuote);
-                    }
-                }
-                // Unquoted, a backslash takes the next character literally;
-                // before a newline it is a line continuation.
-                '\\' => match chars.next() {
-                    Some('\n') => {}
-                    Some(next) => {
-                        in_word = true;
-                        word_quoted = true;
-                        push_char(&mut current, next);
-                    }
-                    None => return Err(ShellParseError::TrailingBackslash),
-                },
-                '#' if !in_word => {
-                    break;
-                }
-                _ => {
-                    in_word = true;
-                    push_char(&mut current, c);
-                }
+        match c {
+            ' ' | '\t' | '\n' | '\r' => w.end(),
+            '\'' => single_quoted(&mut chars, w.quoted(), false)?,
+            '"' => posix_double_quoted(&mut chars, w.quoted())?,
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                ansi_c_quoted(&mut chars, w.quoted())?;
+            }
+            // Unquoted, a backslash takes the next character literally;
+            // before a newline it is a line continuation.
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(next) => push_char(w.quoted(), next),
+                None => return Err(ShellParseError::TrailingBackslash),
             },
-            State::SingleQuoted => match c {
-                '\'' => {
-                    state = State::Normal;
-                }
-                _ => {
-                    push_char(&mut current, c);
-                }
-            },
+            '#' if !w.in_word => break,
+            _ => w.push(c),
         }
     }
+    Ok(w.finish())
+}
 
-    if matches!(state, State::SingleQuoted) {
-        return Err(ShellParseError::UnmatchedSingleQuote);
-    }
-
-    if in_word {
-        if words.is_empty() {
-            first_word_quoted = word_quoted;
+/// Split a line with the [`Quoting::PowerShell`] rules.
+fn split_powershell(input: &str) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
+    let mut w = Words::new(input);
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' | '\r' => w.end(),
+            '\'' => single_quoted(&mut chars, w.quoted(), true)?,
+            '"' => powershell_double_quoted(&mut chars, w.quoted())?,
+            // A line continuation.
+            '`' if chars.peek() == Some(&'\n') => {
+                chars.next();
+            }
+            '`' => backtick_escape(&mut chars, w.quoted())?,
+            '#' if !w.in_word => break,
+            _ => w.push(c),
         }
-        words.push(current);
     }
+    Ok(w.finish())
+}
 
-    Ok((words, first_word_quoted))
+/// Read the rest of a `'...'` string, after the opening quote, into
+/// `output`. With `doubled`, `''` stands for one `'` (PowerShell).
+fn single_quoted(
+    chars: &mut Peekable<Chars>,
+    output: &mut Vec<u8>,
+    doubled: bool,
+) -> Result<(), ShellParseError> {
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if doubled && chars.peek() == Some(&'\'') {
+                chars.next();
+            } else {
+                return Ok(());
+            }
+        }
+        push_char(output, c);
+    }
+    Err(ShellParseError::UnmatchedSingleQuote)
+}
+
+/// Read the rest of a POSIX `"..."` string, after the opening quote, into
+/// `output`. Only `\"`, `\\`, `\$` and `` \` `` are escapes, and `\` + newline
+/// is removed; any other `\X` is kept as it is, as in bash.
+fn posix_double_quoted(
+    chars: &mut Peekable<Chars>,
+    output: &mut Vec<u8>,
+) -> Result<(), ShellParseError> {
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Ok(()),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                Some(next @ ('"' | '\\' | '$' | '`')) => push_char(output, next),
+                Some(next) => {
+                    output.push(b'\\');
+                    push_char(output, next);
+                }
+                None => break,
+            },
+            _ => push_char(output, c),
+        }
+    }
+    Err(ShellParseError::UnmatchedDoubleQuote)
+}
+
+/// Read the rest of a `$'...'` string, after the opening quote, into
+/// `output`, applying C-style escapes.
+fn ansi_c_quoted(chars: &mut Peekable<Chars>, output: &mut Vec<u8>) -> Result<(), ShellParseError> {
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => return Ok(()),
+            '\\' => parse_backslash_escape(chars, output)?,
+            _ => push_char(output, c),
+        }
+    }
+    Err(ShellParseError::UnmatchedSingleQuote)
+}
+
+/// Read the rest of a PowerShell `"..."` string, after the opening quote,
+/// into `output`. Backtick escapes work, and `""` stands for one `"`.
+fn powershell_double_quoted(
+    chars: &mut Peekable<Chars>,
+    output: &mut Vec<u8>,
+) -> Result<(), ShellParseError> {
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if chars.peek() == Some(&'"') => {
+                chars.next();
+                output.push(b'"');
+            }
+            '"' => return Ok(()),
+            '`' => backtick_escape(chars, output)?,
+            _ => push_char(output, c),
+        }
+    }
+    Err(ShellParseError::UnmatchedDoubleQuote)
+}
+
+/// Parse a PowerShell backtick escape, after the backtick, appending the
+/// result to `output`. An unknown `` `X `` is a literal `X`, as in PowerShell.
+fn backtick_escape(
+    chars: &mut Peekable<Chars>,
+    output: &mut Vec<u8>,
+) -> Result<(), ShellParseError> {
+    match chars.next().ok_or(ShellParseError::TrailingBacktick)? {
+        '0' => output.push(0),
+        'a' => output.push(0x07),
+        'b' => output.push(0x08),
+        'e' => output.push(0x1B),
+        'f' => output.push(0x0C),
+        'n' => output.push(b'\n'),
+        'r' => output.push(b'\r'),
+        't' => output.push(b'\t'),
+        'v' => output.push(0x0B),
+        'u' if chars.peek() == Some(&'{') => parse_unicode_braces(chars, output)?,
+        other => push_char(output, other),
+    }
+    Ok(())
+}
+
+/// Parse the `{H..H}` of a `\u{H..H}` or `` `u{H..H} `` escape: 1–6 hex digits
+/// naming a Unicode scalar value, appended to `output` as UTF-8.
+fn parse_unicode_braces(
+    chars: &mut Peekable<Chars>,
+    output: &mut Vec<u8>,
+) -> Result<(), ShellParseError> {
+    if chars.next() != Some('{') {
+        return Err(ShellParseError::InvalidUnicodeEscape);
+    }
+    let mut value: u32 = 0;
+    let mut count = 0u8;
+    loop {
+        match chars.next() {
+            Some('}') => break,
+            Some(d) => {
+                let h = hex_digit(d).ok_or(ShellParseError::InvalidUnicodeEscape)?;
+                count += 1;
+                if count > 6 {
+                    return Err(ShellParseError::InvalidUnicodeEscape);
+                }
+                value = (value << 4) | u32::from(h);
+            }
+            None => return Err(ShellParseError::InvalidUnicodeEscape),
+        }
+    }
+    if count == 0 {
+        return Err(ShellParseError::InvalidUnicodeEscape);
+    }
+    let ch = char::from_u32(value).ok_or(ShellParseError::InvalidUnicodeCodePoint(value))?;
+    push_char(output, ch);
+    Ok(())
 }
 
 /// Append the UTF-8 encoding of `c` to a byte buffer.
@@ -338,13 +596,12 @@ const fn hex_digit(c: char) -> Option<u8> {
     }
 }
 
-/// Parse a backslash escape sequence inside double quotes (or in
+/// Parse a C-style backslash escape inside `$'...'` (or in
 /// [`shell_parse_arg_bytes`]), consuming characters from `chars` and
 /// appending the result to `output`.
 ///
-/// An unrecognised `\X` is preserved as the two characters `\X` (POSIX
-/// double-quote semantics). Unquoted backslashes are handled in
-/// [`split_line`].
+/// An unrecognised `\X` is preserved as the two characters `\X`, as bash
+/// does in `$'...'`. Backslashes elsewhere are handled in [`split_posix`].
 #[inline]
 fn parse_backslash_escape(
     chars: &mut Peekable<Chars>,
@@ -416,35 +673,7 @@ fn parse_backslash_escape(
         }
 
         // ---- Rust-style unicode: \u{H..H} ---------------------------------
-        'u' => {
-            if chars.peek() != Some(&'{') {
-                return Err(ShellParseError::InvalidUnicodeEscape);
-            }
-            chars.next(); // consume '{'
-
-            let mut value: u32 = 0;
-            let mut count = 0u8;
-            loop {
-                match chars.next() {
-                    Some('}') => break,
-                    Some(d) => {
-                        let h = hex_digit(d).ok_or(ShellParseError::InvalidUnicodeEscape)?;
-                        count += 1;
-                        if count > 6 {
-                            return Err(ShellParseError::InvalidUnicodeEscape);
-                        }
-                        value = (value << 4) | u32::from(h);
-                    }
-                    None => return Err(ShellParseError::InvalidUnicodeEscape),
-                }
-            }
-            if count == 0 {
-                return Err(ShellParseError::InvalidUnicodeEscape);
-            }
-            let ch =
-                char::from_u32(value).ok_or(ShellParseError::InvalidUnicodeCodePoint(value))?;
-            push_char(output, ch);
-        }
+        'u' => parse_unicode_braces(chars, output)?,
 
         // ---- fallback ------------------------------------------------------
         // POSIX: in double quotes, unknown \X is kept literally as \X
@@ -535,11 +764,73 @@ mod tests {
     }
 
     #[test]
+    fn double_quoted_keeps_c_escapes() {
+        // As in bash: C escapes only work in $'...'.
+        assert_eq!(
+            shell_parse_line(r#""hello\nworld" "C:\Users\me""#).unwrap(),
+            vec![r"hello\nworld", r"C:\Users\me"],
+        );
+    }
+
+    #[test]
     fn double_quoted_escapes() {
         assert_eq!(
-            shell_parse_line(r#""hello\nworld""#).unwrap(),
-            vec!["hello\nworld"],
+            shell_parse_line(r#""a\"b" "a\\b" "a\$b" "a\`b" "\'""#).unwrap(),
+            vec!["a\"b", r"a\b", "a$b", "a`b", r"\'"],
         );
+    }
+
+    #[test]
+    fn double_quoted_continuation() {
+        assert_eq!(shell_parse_line("\"a\\\nb\"").unwrap(), vec!["ab"]);
+    }
+
+    #[test]
+    fn double_quoted_trailing_backslash_is_unmatched() {
+        assert_eq!(
+            shell_parse_line(r#""abc\"#),
+            Err(ShellParseError::UnmatchedDoubleQuote),
+        );
+    }
+
+    // ---- ANSI-C quotes -----------------------------------------------------
+
+    #[test]
+    fn ansi_c_quoted() {
+        assert_eq!(
+            shell_parse_line(r"$'a\tb' x$'\n'y $'it\'s'").unwrap(),
+            vec!["a\tb", "x\ny", "it's"],
+        );
+    }
+
+    #[test]
+    fn ansi_c_unknown_escape_preserved() {
+        assert_eq!(shell_parse_line(r"$'\z'").unwrap(), vec![r"\z"]);
+    }
+
+    #[test]
+    fn dollar_without_quote_is_literal() {
+        assert_eq!(
+            shell_parse_line(r#"$HOME a$ "$'x'" '$'"#).unwrap(),
+            vec!["$HOME", "a$", "$'x'", "$"],
+        );
+    }
+
+    #[test]
+    fn unmatched_ansi_c_quote() {
+        assert_eq!(
+            shell_parse_line(r"$'abc"),
+            Err(ShellParseError::UnmatchedSingleQuote),
+        );
+        assert_eq!(
+            shell_parse_line(r"$'abc\"),
+            Err(ShellParseError::TrailingBackslash),
+        );
+    }
+
+    #[test]
+    fn ansi_c_quote_marks_first_word() {
+        assert!(first_quoted("$'ll'"));
     }
 
     #[test]
@@ -597,15 +888,15 @@ mod tests {
 
     #[test]
     fn simple_escapes() {
-        assert_eq!(shell_parse_line(r#""\a""#).unwrap(), vec!["\x07"]);
-        assert_eq!(shell_parse_line(r#""\b""#).unwrap(), vec!["\x08"]);
-        assert_eq!(shell_parse_line(r#""\e""#).unwrap(), vec!["\x1B"]);
-        assert_eq!(shell_parse_line(r#""\E""#).unwrap(), vec!["\x1B"]);
-        assert_eq!(shell_parse_line(r#""\f""#).unwrap(), vec!["\x0C"]);
-        assert_eq!(shell_parse_line(r#""\n""#).unwrap(), vec!["\n"]);
-        assert_eq!(shell_parse_line(r#""\r""#).unwrap(), vec!["\r"]);
-        assert_eq!(shell_parse_line(r#""\t""#).unwrap(), vec!["\t"]);
-        assert_eq!(shell_parse_line(r#""\v""#).unwrap(), vec!["\x0B"]);
+        assert_eq!(shell_parse_line(r"$'\a'").unwrap(), vec!["\x07"]);
+        assert_eq!(shell_parse_line(r"$'\b'").unwrap(), vec!["\x08"]);
+        assert_eq!(shell_parse_line(r"$'\e'").unwrap(), vec!["\x1B"]);
+        assert_eq!(shell_parse_line(r"$'\E'").unwrap(), vec!["\x1B"]);
+        assert_eq!(shell_parse_line(r"$'\f'").unwrap(), vec!["\x0C"]);
+        assert_eq!(shell_parse_line(r"$'\n'").unwrap(), vec!["\n"]);
+        assert_eq!(shell_parse_line(r"$'\r'").unwrap(), vec!["\r"]);
+        assert_eq!(shell_parse_line(r"$'\t'").unwrap(), vec!["\t"]);
+        assert_eq!(shell_parse_line(r"$'\v'").unwrap(), vec!["\x0B"]);
         assert_eq!(shell_parse_line(r"\\").unwrap(), vec!["\\"]);
         assert_eq!(shell_parse_line(r"\'").unwrap(), vec!["'"]);
         assert_eq!(shell_parse_line(r#"\""#).unwrap(), vec!["\""]);
@@ -635,9 +926,9 @@ mod tests {
     }
 
     #[test]
-    fn escapes_work_in_double_quotes() {
+    fn escapes_work_in_ansi_c_quotes() {
         assert_eq!(
-            shell_parse_line(r#""a\tb" "\version""#).unwrap(),
+            shell_parse_line(r"$'a\tb' $'\version'").unwrap(),
             vec!["a\tb", "\x0Bersion"]
         );
     }
@@ -645,13 +936,13 @@ mod tests {
     #[test]
     fn octal_escape() {
         // \0101 = 'A' (65 decimal)
-        assert_eq!(shell_parse_line(r#""\0101""#).unwrap(), vec!["A"]);
+        assert_eq!(shell_parse_line(r"$'\0101'").unwrap(), vec!["A"]);
     }
 
     #[test]
     fn octal_max() {
         assert_eq!(
-            shell_parse_line_bytes(r#""\0377""#).unwrap(),
+            shell_parse_line_bytes(r"$'\0377'").unwrap(),
             vec![vec![0xFF]],
         );
     }
@@ -660,30 +951,30 @@ mod tests {
     fn octal_overflow_stops_early() {
         // \0777: first two digits give \077 = 63 = '?', third '7' would
         // push to 511 which overflows u8, so it stays as literal text.
-        assert_eq!(shell_parse_line(r#""\0777""#).unwrap(), vec!["?7"]);
+        assert_eq!(shell_parse_line(r"$'\0777'").unwrap(), vec!["?7"]);
     }
 
     #[test]
     fn octal_nul() {
-        assert_eq!(shell_parse_line(r#""\0""#).unwrap(), vec!["\0"]);
+        assert_eq!(shell_parse_line(r"$'\0'").unwrap(), vec!["\0"]);
     }
 
     // ---- hex escape --------------------------------------------------------
 
     #[test]
     fn hex_escape() {
-        assert_eq!(shell_parse_line(r#""\x41\x42\x43""#).unwrap(), vec!["ABC"]);
+        assert_eq!(shell_parse_line(r"$'\x41\x42\x43'").unwrap(), vec!["ABC"]);
     }
 
     #[test]
     fn hex_escape_single_digit() {
-        assert_eq!(shell_parse_line(r#""\xA""#).unwrap(), vec!["\n"]); // 0x0A = newline
+        assert_eq!(shell_parse_line(r"$'\xA'").unwrap(), vec!["\n"]); // 0x0A = newline
     }
 
     #[test]
     fn hex_escape_invalid() {
         assert_eq!(
-            shell_parse_line(r#""\xZZ""#),
+            shell_parse_line(r"$'\xZZ'"),
             Err(ShellParseError::InvalidHexEscape),
         );
     }
@@ -691,7 +982,7 @@ mod tests {
     #[test]
     fn hex_escape_high_byte_in_split() {
         assert_eq!(
-            shell_parse_line_bytes(r#""\xFF""#).unwrap(),
+            shell_parse_line_bytes(r"$'\xFF'").unwrap(),
             vec![vec![0xFF]],
         );
     }
@@ -715,18 +1006,18 @@ mod tests {
 
     #[test]
     fn unicode_escape_ascii() {
-        assert_eq!(shell_parse_line(r#""\u{41}""#).unwrap(), vec!["A"]);
+        assert_eq!(shell_parse_line(r"$'\u{41}'").unwrap(), vec!["A"]);
     }
 
     #[test]
     fn unicode_escape_emoji() {
-        assert_eq!(shell_parse_line(r#""\u{1f980}""#).unwrap(), vec!["🦀"]);
+        assert_eq!(shell_parse_line(r"$'\u{1f980}'").unwrap(), vec!["🦀"]);
     }
 
     #[test]
     fn unicode_escape_missing_brace() {
         assert_eq!(
-            shell_parse_line(r#""\u0041""#),
+            shell_parse_line(r"$'\u0041'"),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -734,7 +1025,7 @@ mod tests {
     #[test]
     fn unicode_escape_empty_braces() {
         assert_eq!(
-            shell_parse_line(r#""\u{}""#),
+            shell_parse_line(r"$'\u{}'"),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -742,7 +1033,7 @@ mod tests {
     #[test]
     fn unicode_escape_too_many_digits() {
         assert_eq!(
-            shell_parse_line(r#""\u{1234567}""#),
+            shell_parse_line(r"$'\u{1234567}'"),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -750,7 +1041,7 @@ mod tests {
     #[test]
     fn unicode_escape_invalid_code_point() {
         assert_eq!(
-            shell_parse_line(r#""\u{D800}""#),
+            shell_parse_line(r"$'\u{D800}'"),
             Err(ShellParseError::InvalidUnicodeCodePoint(0xD800)),
         );
     }
@@ -902,7 +1193,7 @@ mod tests {
     fn max_length_unicode() {
         // \u{10FFFF} is the maximum valid Unicode code point
         assert_eq!(
-            shell_parse_line(r#""\u{10FFFF}""#).unwrap(),
+            shell_parse_line(r"$'\u{10FFFF}'").unwrap(),
             vec!["\u{10FFFF}"],
         );
     }
@@ -911,7 +1202,7 @@ mod tests {
     fn octal_overflow_all_digits() {
         // \0400 would be 256, which overflows u8. Only \040 (32, space) is
         // consumed; the trailing '0' is literal.
-        assert_eq!(shell_parse_line(r#""\0400""#).unwrap(), vec![" 0"]);
+        assert_eq!(shell_parse_line(r"$'\0400'").unwrap(), vec![" 0"]);
     }
 
     #[test]
@@ -970,7 +1261,7 @@ mod tests {
     #[test]
     fn shell_parse_line_high_byte_word() {
         use std::os::unix::ffi::OsStrExt;
-        let words = shell_parse_line(r#""\xFF" "\xFE""#).unwrap();
+        let words = shell_parse_line(r"$'\xFF' $'\xFE'").unwrap();
         assert_eq!(words.len(), 2);
         assert_eq!(words[0].as_os_str().as_bytes(), &[0xFF]);
         assert_eq!(words[1].as_os_str().as_bytes(), &[0xFE]);
@@ -995,7 +1286,7 @@ mod tests {
     #[test]
     fn shell_parse_line_high_byte_word_is_invalid_on_windows() {
         assert_eq!(
-            shell_parse_line(r#""\xFF" "\xFE""#),
+            shell_parse_line(r"$'\xFF' $'\xFE'"),
             Err(ShellParseError::InvalidUtf8)
         );
     }
@@ -1009,14 +1300,16 @@ mod tests {
     // ---- parse_command_line ------------------------------------------------
 
     fn first_quoted(line: &str) -> bool {
-        parse_command_line(line).unwrap().first_word_quoted
+        parse_command_line(line, Quoting::Posix)
+            .unwrap()
+            .first_word_quoted
     }
 
     #[test]
     fn command_line_words_match_shell_parse_line() {
         for line in ["ll 'a b' c", r#""x" \y"#, "", "  # comment", "l\\\nl"] {
             assert_eq!(
-                parse_command_line(line).unwrap().words,
+                parse_command_line(line, Quoting::Posix).unwrap().words,
                 shell_parse_line(line).unwrap(),
                 "{line:?}"
             );
@@ -1042,7 +1335,7 @@ mod tests {
 
     #[test]
     fn command_line_continuation_is_not_quoting() {
-        let line = parse_command_line("l\\\nl x").unwrap();
+        let line = parse_command_line("l\\\nl x", Quoting::Posix).unwrap();
         assert_eq!(line.words, ["ll", "x"]);
         assert!(!line.first_word_quoted);
     }
@@ -1050,8 +1343,146 @@ mod tests {
     #[test]
     fn command_line_reports_errors() {
         assert_eq!(
-            parse_command_line("'oops"),
+            parse_command_line("'oops", Quoting::Posix),
             Err(ShellParseError::UnmatchedSingleQuote)
+        );
+    }
+
+    // ---- PowerShell rules --------------------------------------------------
+
+    fn ps(line: &str) -> Vec<OsString> {
+        Quoting::PowerShell.split(line).unwrap()
+    }
+
+    fn ps_err(line: &str) -> ShellParseError {
+        Quoting::PowerShell.split(line).unwrap_err()
+    }
+
+    #[test]
+    fn ps_backslash_is_ordinary() {
+        assert_eq!(
+            ps(r#"cd C:\Users\me "C:\Program Files" 'a\nb' \"#),
+            vec!["cd", r"C:\Users\me", r"C:\Program Files", r"a\nb", "\\"],
+        );
+    }
+
+    #[test]
+    fn ps_single_quotes() {
+        assert_eq!(
+            ps("'it''s' '' 'a`tb' 'x\"y'"),
+            vec!["it's", "", "a`tb", "x\"y"]
+        );
+        assert_eq!(ps_err("'abc"), ShellParseError::UnmatchedSingleQuote);
+        assert_eq!(ps_err("'abc''"), ShellParseError::UnmatchedSingleQuote);
+    }
+
+    #[test]
+    fn ps_double_quotes() {
+        assert_eq!(
+            ps(r#""a b" "say ""hi""" "a`"b" "it's" """#),
+            vec!["a b", "say \"hi\"", "a\"b", "it's", ""],
+        );
+        assert_eq!(ps_err(r#""abc"#), ShellParseError::UnmatchedDoubleQuote);
+        assert_eq!(ps_err(r#""abc`""#), ShellParseError::UnmatchedDoubleQuote);
+    }
+
+    #[test]
+    fn ps_backtick_escapes() {
+        let line = "\"`0`a`b`e`f`n`r`t`v\" a`tb";
+        assert_eq!(ps(line), vec!["\0\x07\x08\x1B\x0C\n\r\t\x0B", "a\tb"]);
+    }
+
+    #[test]
+    fn ps_unknown_backtick_escape_is_literal() {
+        assert_eq!(
+            ps("`q a` b `` `' `$x `#x `u"),
+            vec!["q", "a b", "`", "'", "$x", "#x", "u"]
+        );
+    }
+
+    #[test]
+    fn ps_unicode_escape() {
+        assert_eq!(ps("`u{41} \"`u{1f980}\""), vec!["A", "🦀"]);
+        assert_eq!(ps_err("`u{}"), ShellParseError::InvalidUnicodeEscape);
+        assert_eq!(ps_err("`u{1234567}"), ShellParseError::InvalidUnicodeEscape);
+        assert_eq!(
+            ps_err("`u{D800}"),
+            ShellParseError::InvalidUnicodeCodePoint(0xD800)
+        );
+    }
+
+    #[test]
+    fn ps_trailing_backtick() {
+        assert_eq!(ps_err("abc`"), ShellParseError::TrailingBacktick);
+        assert_eq!(ps_err("\"abc`"), ShellParseError::TrailingBacktick);
+    }
+
+    #[test]
+    fn ps_line_continuation() {
+        assert_eq!(ps("one`\ntwo"), vec!["onetwo"]);
+        assert_eq!(ps("one `\n two"), vec!["one", "two"]);
+        // Inside double quotes the newline is kept.
+        assert_eq!(ps("\"a`\nb\""), vec!["a\nb"]);
+    }
+
+    #[test]
+    fn ps_comments_and_joined_parts() {
+        assert_eq!(ps("a 'b'c\"d\" # rest"), vec!["a", "bcd"]);
+        assert_eq!(ps("a#b '#'"), vec!["a#b", "#"]);
+    }
+
+    #[test]
+    fn ps_dollar_quote_is_not_special() {
+        assert_eq!(ps(r"$'a\tb'"), vec![r"$a\tb"]);
+    }
+
+    #[test]
+    fn ps_first_word_quoted() {
+        let quoted = |line| {
+            parse_command_line(line, Quoting::PowerShell)
+                .unwrap()
+                .first_word_quoted
+        };
+        for line in ["'ll'", "\"ll\"", "`ll", "l`l", "l'l'"] {
+            assert!(quoted(line), "{line:?}");
+        }
+        for line in [r"\ll", "ll 'x'", "l`\nl"] {
+            assert!(!quoted(line), "{line:?}");
+        }
+    }
+
+    // ---- Quoting -----------------------------------------------------------
+
+    #[test]
+    fn quoting_native_and_names() {
+        let expected = if cfg!(windows) {
+            Quoting::PowerShell
+        } else {
+            Quoting::Posix
+        };
+        assert_eq!(Quoting::native(), expected);
+        assert_eq!(Quoting::default(), expected);
+        assert_eq!(Quoting::Posix.name(), "posix");
+        assert_eq!(Quoting::PowerShell.name(), "powershell");
+    }
+
+    #[test]
+    fn posix_split_matches_shell_parse_line() {
+        for line in ["a 'b c' \"d\\\"\" $'\\t'", r"x\ y"] {
+            assert_eq!(
+                Quoting::Posix.split(line).unwrap(),
+                shell_parse_line(line).unwrap()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ps_split_high_byte_is_invalid_on_windows() {
+        // PowerShell rules can't make non-UTF-8 bytes; NUL is fine.
+        assert_eq!(
+            Quoting::PowerShell.split_bytes("`0").unwrap(),
+            vec![vec![0]]
         );
     }
 }
