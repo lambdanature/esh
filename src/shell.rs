@@ -506,7 +506,7 @@ impl Shell for BasicShell {
 
 /// Builder for constructing a [`Shell`] instance.
 ///
-/// Use [`shell_config!`] for a convenient starting point that automatically
+/// Use [`shell_config!`](crate::shell_config) for a convenient starting point that automatically
 /// fills in the binary name, package name, and version from Cargo metadata.
 #[must_use]
 pub struct ShellConfig {
@@ -539,7 +539,7 @@ macro_rules! shell_config {
 impl ShellConfig {
     /// Create a new configuration with the given name, package name, and version.
     ///
-    /// Prefer [`shell_config!`] which fills these in from Cargo metadata.
+    /// Prefer [`shell_config!`](crate::shell_config) which fills these in from Cargo metadata.
     pub fn new(
         name: impl Into<String>,
         pkg_name: impl Into<String>,

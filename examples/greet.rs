@@ -38,8 +38,8 @@ fn handle(_sh: &dyn Shell, matches: &ArgMatches) -> HandlerResult {
 
 fn main() -> Result<ExitCode, ShellError> {
     shell_config!("hello")
-        .cli_cmds(Arc::new(HelloCommands::augment_subcommands))
-        .cli_handler(Arc::new(handle))
+        .shared_cmds(Arc::new(HelloCommands::augment_subcommands))
+        .shared_handler(Arc::new(handle))
         .build()
         .run()
 }
