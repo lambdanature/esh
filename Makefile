@@ -16,13 +16,13 @@ release: ## Build the project in release mode
 	cargo build --release
 
 test-quiet: ## Run tests, quietly
-	cargo nextest run --status-level fail
+	cargo nextest run --all-features --status-level fail
 
 test: ## Run tests
-	cargo nextest run
+	cargo nextest run --all-features
 
 test-release: ## Run tests in release mode
-	cargo nextest run --release
+	cargo nextest run --all-features --release
 
 check-precommit:
 	@diff -uN "$(HOOK)" .git-pre-commit-template || ( \
