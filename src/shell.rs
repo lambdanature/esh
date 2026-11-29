@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tracing::{info, warn};
 
-use crate::repl::{LineSource, LoopStep, StdinSource};
+use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
 
 /// Errors returned by shell operations.
 #[derive(Error, Debug)]
@@ -176,15 +176,28 @@ macro_rules! add_sh {
 #[derive(Subcommand)]
 enum BasicCliCommands {
     /// Start the interactive shell
-    Shell,
+    Shell(ShellCmdArgs),
+}
+
+#[derive(Args)]
+struct ShellCmdArgs {
+    /// How to read input lines (env and allowed values are set in `build_cmd`)
+    #[arg(long)]
+    line_editor: Option<String>,
 }
 
 fn handle_basic_cli_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match BasicCliCommands::from_arg_matches(matches) {
-        Ok(BasicCliCommands::Shell) => {
+        Ok(BasicCliCommands::Shell(args)) => {
+            let explicit = args
+                .line_editor
+                .as_deref()
+                .map(InputMethod::parse)
+                .transpose()
+                .map_err(ShellError::Internal)?;
             let interactive = std::io::stdin().is_terminal();
-            let mut src = StdinSource::new(std::io::BufReader::new(std::io::stdin()), interactive);
-            sh.run_repl(&mut src, interactive)
+            let mut src = open_source(choose_input(explicit, interactive), interactive)?;
+            sh.run_repl(src.as_mut(), interactive)
         }
         Err(_) => Err(ShellError::CommandNotFound),
     }
@@ -317,7 +330,23 @@ impl BasicShell {
         let cmd = Command::new(self.name.clone())
             .subcommand_required(true)
             .arg_required_else_help(true);
-        Self::augment(cmd, &[&self.shared_group, &self.cli_group])
+        let cmd = Self::augment(cmd, &[&self.shared_group, &self.cli_group]);
+
+        // `shell --line-editor`: only the compiled-in methods, also read from
+        // <NAME>_LINE_EDITOR; hidden when stdin is the only choice.
+        let env_name = format!("{}_LINE_EDITOR", crate::make_env_ident(&self.name));
+        let single = InputMethod::AVAILABLE.len() < 2;
+        cmd.mut_subcommand("shell", |sub| {
+            sub.mut_arg("line_editor", |arg| {
+                arg.env(env_name)
+                    .value_name("METHOD")
+                    .value_parser(clap::builder::PossibleValuesParser::new(
+                        InputMethod::names(),
+                    ))
+                    .help("How to read input lines")
+                    .hide(single)
+            })
+        })
     }
 
     /// The prompt's `Command`: shared plus prompt-only args and subcommands.

@@ -92,6 +92,217 @@ impl<R: BufRead> LineSource for StdinSource<R> {
     }
 }
 
+/// How the prompt reads its lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMethod {
+    /// Plain stdin, no editing or history.
+    Stdin,
+    /// The `rustyline` line editor.
+    #[cfg(feature = "rustyline")]
+    Rustyline,
+    /// The `reedline` line editor.
+    #[cfg(feature = "reedline")]
+    Reedline,
+}
+
+impl InputMethod {
+    /// Every method compiled into this build.
+    pub const AVAILABLE: &'static [Self] = &[
+        Self::Stdin,
+        #[cfg(feature = "rustyline")]
+        Self::Rustyline,
+        #[cfg(feature = "reedline")]
+        Self::Reedline,
+    ];
+
+    /// The default on a terminal: the first of these compiled in.
+    const PREFERRED: &'static [Self] = &[
+        #[cfg(feature = "rustyline")]
+        Self::Rustyline,
+        #[cfg(feature = "reedline")]
+        Self::Reedline,
+        Self::Stdin,
+    ];
+
+    /// The name used on the command line and in the environment variable.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stdin => "stdin",
+            #[cfg(feature = "rustyline")]
+            Self::Rustyline => "rustyline",
+            #[cfg(feature = "reedline")]
+            Self::Reedline => "reedline",
+        }
+    }
+
+    /// Names of every compiled-in method.
+    pub fn names() -> Vec<&'static str> {
+        Self::AVAILABLE.iter().map(|m| m.name()).collect()
+    }
+
+    /// Look a method up by name.
+    ///
+    /// # Errors
+    ///
+    /// Unknown or not compiled in; the message lists the valid names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        Self::AVAILABLE
+            .iter()
+            .copied()
+            .find(|m| m.name() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown line editor '{s}', expected one of: {}",
+                    Self::names().join(", ")
+                )
+            })
+    }
+}
+
+/// Pick the input method: an explicit choice wins; piped input uses stdin;
+/// a terminal gets the best editor compiled in.
+pub fn choose_input(explicit: Option<InputMethod>, stdin_is_terminal: bool) -> InputMethod {
+    match explicit {
+        Some(m) => m,
+        None if !stdin_is_terminal => InputMethod::Stdin,
+        None => InputMethod::PREFERRED
+            .first()
+            .copied()
+            .unwrap_or(InputMethod::Stdin),
+    }
+}
+
+/// Open a [`LineSource`] for `method`. `interactive` controls whether plain
+/// stdin prints a prompt.
+///
+/// # Errors
+///
+/// The line editor could not be set up (for example, no usable terminal).
+// Only the rustyline adapter can fail to start; without it the Result is
+// always Ok, which clippy flags.
+#[cfg_attr(not(feature = "rustyline"), allow(clippy::unnecessary_wraps))]
+pub fn open_source(
+    method: InputMethod,
+    interactive: bool,
+) -> Result<Box<dyn LineSource>, ShellError> {
+    match method {
+        InputMethod::Stdin => Ok(Box::new(StdinSource::new(
+            std::io::BufReader::new(std::io::stdin()),
+            interactive,
+        ))),
+        #[cfg(feature = "rustyline")]
+        InputMethod::Rustyline => Ok(Box::new(editors::RustylineSource::new()?)),
+        #[cfg(feature = "reedline")]
+        InputMethod::Reedline => Ok(Box::new(editors::ReedlineSource::new())),
+    }
+}
+
+/// Reject a line an editor returned if it is over [`MAX_LINE_LEN`].
+#[cfg(any(feature = "rustyline", feature = "reedline"))]
+fn check_len(line: String) -> Result<Option<String>, ShellError> {
+    if line.len() > MAX_LINE_LEN {
+        Err(ShellError::InvalidInput(format!(
+            "line longer than {MAX_LINE_LEN} bytes"
+        )))
+    } else {
+        Ok(Some(line))
+    }
+}
+
+/// Adapters for the optional line editors. They need a real terminal, so
+/// they are kept thin.
+#[cfg(any(feature = "rustyline", feature = "reedline"))]
+mod editors {
+    use super::{check_len, LineSource};
+    use crate::shell::ShellError;
+
+    #[cfg(feature = "rustyline")]
+    pub struct RustylineSource(rustyline::DefaultEditor);
+
+    #[cfg(feature = "rustyline")]
+    impl RustylineSource {
+        pub fn new() -> Result<Self, ShellError> {
+            rustyline::DefaultEditor::new()
+                .map(Self)
+                .map_err(|e| ShellError::Internal(format!("can't start rustyline: {e}")))
+        }
+    }
+
+    #[cfg(feature = "rustyline")]
+    impl LineSource for RustylineSource {
+        fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError> {
+            use rustyline::error::ReadlineError;
+            match self.0.readline(prompt) {
+                Ok(line) => check_len(line),
+                // Ctrl-C drops the current line
+                Err(ReadlineError::Interrupted) => Ok(Some(String::new())),
+                Err(ReadlineError::Eof) => Ok(None),
+                Err(ReadlineError::Io(e)) => Err(ShellError::Io(e)),
+                Err(e) => Err(ShellError::Internal(format!("rustyline: {e}"))),
+            }
+        }
+
+        fn add_history(&mut self, line: &str) {
+            if let Err(e) = self.0.add_history_entry(line) {
+                tracing::debug!("rustyline: can't add history entry: {e}");
+            }
+        }
+    }
+
+    #[cfg(feature = "reedline")]
+    pub struct ReedlineSource(reedline::Reedline);
+
+    #[cfg(feature = "reedline")]
+    impl ReedlineSource {
+        pub fn new() -> Self {
+            Self(reedline::Reedline::create())
+        }
+    }
+
+    /// Shows just the prompt text: no indicator, no right-hand prompt.
+    #[cfg(feature = "reedline")]
+    struct PlainPrompt<'a>(&'a str);
+
+    #[cfg(feature = "reedline")]
+    impl reedline::Prompt for PlainPrompt<'_> {
+        fn render_prompt_left(&self) -> std::borrow::Cow<'_, str> {
+            self.0.into()
+        }
+        fn render_prompt_right(&self) -> std::borrow::Cow<'_, str> {
+            "".into()
+        }
+        fn render_prompt_indicator(
+            &self,
+            _mode: reedline::PromptEditMode,
+        ) -> std::borrow::Cow<'_, str> {
+            "".into()
+        }
+        fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
+            "".into()
+        }
+        fn render_prompt_history_search_indicator(
+            &self,
+            _search: reedline::PromptHistorySearch,
+        ) -> std::borrow::Cow<'_, str> {
+            "(search) ".into()
+        }
+    }
+
+    #[cfg(feature = "reedline")]
+    impl LineSource for ReedlineSource {
+        fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError> {
+            use reedline::Signal;
+            // reedline keeps its own history
+            match self.0.read_line(&PlainPrompt(prompt))? {
+                Signal::Success(line) => check_len(line),
+                Signal::CtrlD => Ok(None),
+                // Ctrl-C and anything else drop the current line
+                _ => Ok(Some(String::new())),
+            }
+        }
+    }
+}
+
 /// Read lines from `src`, split each into words and hand them to `dispatch`,
 /// until end of input or [`LoopStep::Exit`].
 ///
@@ -286,6 +497,102 @@ mod tests {
         });
         assert!(!ok.unwrap());
         assert_eq!(calls, 1);
+    }
+
+    // -- Input method choice ----------------------------------------------
+
+    #[test]
+    fn choose_explicit_wins() {
+        assert_eq!(
+            choose_input(Some(InputMethod::Stdin), true),
+            InputMethod::Stdin
+        );
+        #[cfg(feature = "rustyline")]
+        assert_eq!(
+            choose_input(Some(InputMethod::Rustyline), false),
+            InputMethod::Rustyline
+        );
+    }
+
+    #[test]
+    fn choose_non_terminal_is_stdin() {
+        assert_eq!(choose_input(None, false), InputMethod::Stdin);
+    }
+
+    #[test]
+    #[cfg(feature = "rustyline")]
+    fn choose_terminal_prefers_rustyline() {
+        assert_eq!(choose_input(None, true), InputMethod::Rustyline);
+    }
+
+    #[test]
+    #[cfg(all(feature = "reedline", not(feature = "rustyline")))]
+    fn choose_terminal_reedline_when_only_editor() {
+        assert_eq!(choose_input(None, true), InputMethod::Reedline);
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "rustyline", feature = "reedline")))]
+    fn choose_terminal_stdin_without_editors() {
+        assert_eq!(choose_input(None, true), InputMethod::Stdin);
+    }
+
+    #[test]
+    fn parse_known_and_unknown_names() {
+        for m in InputMethod::AVAILABLE {
+            assert_eq!(InputMethod::parse(m.name()), Ok(*m));
+        }
+        let err = InputMethod::parse("nope").expect_err("nope should not parse");
+        for m in InputMethod::AVAILABLE {
+            assert!(err.contains(m.name()), "{err}");
+        }
+    }
+
+    #[test]
+    fn stdin_source_opens() {
+        assert!(open_source(InputMethod::Stdin, false).is_ok());
+    }
+
+    #[test]
+    fn stdin_source_with_prompt_still_reads() {
+        let mut src = StdinSource::new(Cursor::new(b"x\n".to_vec()), true);
+        assert_eq!(src.read_line("t> ").unwrap(), Some("x".into()));
+        assert_eq!(src.read_line("t> ").unwrap(), None);
+    }
+
+    #[test]
+    #[cfg(any(feature = "rustyline", feature = "reedline"))]
+    fn check_len_limits_editor_lines() {
+        assert_eq!(check_len("ok".into()).unwrap(), Some("ok".into()));
+        assert!(matches!(
+            check_len("x".repeat(MAX_LINE_LEN + 1)),
+            Err(ShellError::InvalidInput(_))
+        ));
+    }
+
+    // Tests run without a terminal: the editors must still start, and must
+    // fail or end cleanly instead of hanging or panicking.
+
+    #[test]
+    #[cfg(feature = "rustyline")]
+    fn rustyline_without_terminal_does_not_panic() {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return; // would wait for a person to type
+        }
+        let mut src = open_source(InputMethod::Rustyline, false).expect("rustyline");
+        src.add_history("version");
+        let _ = src.read_line("t> ");
+    }
+
+    #[test]
+    #[cfg(feature = "reedline")]
+    fn reedline_without_terminal_does_not_panic() {
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return; // would wait for a person to type
+        }
+        let mut src = open_source(InputMethod::Reedline, false).expect("reedline");
+        src.add_history("version");
+        let _ = src.read_line("t> ");
     }
 
     fn read_all(input: &[u8]) -> Vec<Result<String, String>> {
