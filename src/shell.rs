@@ -100,6 +100,7 @@ struct BasicShell {
     name: String,
     pkg_name: String,
     version: String,
+    shared_group: CommandGroup,
     cli_group: CommandGroup,
     #[allow(dead_code)] // used by future REPL mode
     shell_group: CommandGroup,
@@ -122,8 +123,8 @@ struct BasicShell {
 ///
 /// ```ignore
 /// add_sh!(weak => {
-///     CMDS BasicSharedCommands          [ shell_group, cli_group ],
-///     HNDS handle_basic_shared_command  [ shell_group, cli_group ],
+///     CMDS BasicSharedCommands          [ shared_group ],
+///     HNDS handle_basic_shared_command  [ shared_group ],
 ///     ARGS BasicCliArgs                 [              cli_group ],
 /// });
 /// ```
@@ -241,18 +242,18 @@ fn handle_vfs_shared_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerRe
 }
 
 impl BasicShell {
-    fn new(
-        name: String,
-        pkg_name: String,
-        version: String,
-        shell_group: CommandGroup,
-        cli_group: CommandGroup,
-        vfs_lookup: Option<VfsLookup>,
-        init_tracing: bool,
-    ) -> Arc<Self> {
+    fn new(cfg: ShellConfig) -> Arc<Self> {
+        let ShellConfig {
+            name,
+            pkg_name,
+            version,
+            mut shared_group,
+            mut cli_group,
+            mut shell_group,
+            vfs_lookup,
+            init_tracing,
+        } = cfg;
         let has_vfs = vfs_lookup.is_some();
-        let mut shell_group = shell_group;
-        let mut cli_group = cli_group;
 
         // Build the Arc with new_cyclic so handler closures can capture a
         // Weak reference to the shell being constructed. The Weak is
@@ -261,8 +262,8 @@ impl BasicShell {
         // is alive.
         Arc::new_cyclic(|weak: &Weak<Self>| {
             add_sh!(weak => {
-                CMDS BasicSharedCommands           [ shell_group, cli_group ],
-                HNDS handle_basic_shared_command   [ shell_group, cli_group ],
+                CMDS BasicSharedCommands           [ shared_group ],
+                HNDS handle_basic_shared_command   [ shared_group ],
 
                 CMDS BasicShellCommands            [ shell_group            ],
                 HNDS handle_basic_shell_command    [ shell_group            ],
@@ -274,8 +275,8 @@ impl BasicShell {
 
             if has_vfs {
                 add_sh!(weak => {
-                    CMDS VfsSharedCommands         [ shell_group, cli_group ],
-                    HNDS handle_vfs_shared_command [ shell_group, cli_group ],
+                    CMDS VfsSharedCommands         [ shared_group ],
+                    HNDS handle_vfs_shared_command [ shared_group ],
                 });
             }
 
@@ -283,8 +284,9 @@ impl BasicShell {
                 name,
                 pkg_name,
                 version,
-                shell_group,
+                shared_group,
                 cli_group,
+                shell_group,
                 vfs_lookup,
                 vfs: Mutex::new(None),
                 init_tracing,
@@ -292,20 +294,53 @@ impl BasicShell {
         })
     }
 
+    /// The command-line `Command`: shared plus CLI-only args and subcommands.
     fn build_cmd(&self) -> Command {
-        let mut cmd = Command::new(self.name.clone())
+        let cmd = Command::new(self.name.clone())
             .subcommand_required(true)
             .arg_required_else_help(true);
+        Self::augment(cmd, &[&self.shared_group, &self.cli_group])
+    }
 
-        for args in &self.cli_group.args {
-            cmd = (args)(cmd);
+    /// The prompt's `Command`: shared plus prompt-only args and subcommands.
+    #[allow(dead_code)] // used by the REPL loop (next commit)
+    fn build_shell_cmd(&self) -> Command {
+        let cmd = Command::new(self.name.clone())
+            .no_binary_name(true)
+            .subcommand_required(true)
+            .disable_version_flag(true);
+        Self::augment(cmd, &[&self.shared_group, &self.shell_group])
+    }
+
+    fn augment(mut cmd: Command, groups: &[&CommandGroup]) -> Command {
+        for group in groups {
+            for args in &group.args {
+                cmd = (args)(cmd);
+            }
         }
-
-        for cmds in &self.cli_group.cmds {
-            cmd = (cmds)(cmd);
+        for group in groups {
+            for cmds in &group.cmds {
+                cmd = (cmds)(cmd);
+            }
         }
-
         cmd
+    }
+
+    /// Run the handlers of `groups` in order until one claims the command.
+    ///
+    /// Pass the mode-specific group first, so its handlers can override shared ones.
+    fn dispatch(&self, groups: &[&CommandGroup], matches: &ArgMatches) -> HandlerResult {
+        for group in groups {
+            for handler in &group.hnds {
+                match (handler)(self, matches) {
+                    Err(ShellError::CommandNotFound) => {} // give the next handler a chance
+                    other => return other,
+                }
+            }
+        }
+        Err(ShellError::Internal(
+            "no handler matched the command".into(),
+        ))
     }
 }
 
@@ -373,17 +408,7 @@ impl Shell for BasicShell {
                 .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))? = Some(vfs);
         }
 
-        for handler in &self.cli_group.hnds {
-            match (handler)(self, &matches) {
-                Ok(code) => return Ok(code),
-                Err(ShellError::CommandNotFound) => {} // Continue and give next handler a chance
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err(ShellError::Internal(
-            "no handler matched the command".into(),
-        ))
+        self.dispatch(&[&self.cli_group, &self.shared_group], &matches)
     }
 }
 
@@ -396,6 +421,7 @@ pub struct ShellConfig {
     name: String,
     pkg_name: String,
     version: String,
+    shared_group: CommandGroup,
     cli_group: CommandGroup,
     shell_group: CommandGroup,
     vfs_lookup: Option<VfsLookup>,
@@ -431,6 +457,7 @@ impl ShellConfig {
             name: name.into(),
             pkg_name: pkg_name.into(),
             version: version.into(),
+            shared_group: CommandGroup::default(),
             cli_group: CommandGroup::default(),
             shell_group: CommandGroup::default(),
             vfs_lookup: None,
@@ -444,37 +471,61 @@ impl ShellConfig {
         self
     }
 
-    /// Register an [`Augmentor`] that adds arguments to the CLI command.
+    /// Register an [`Augmentor`] that adds arguments to both the CLI and the
+    /// interactive shell.
+    pub fn shared_args(mut self, args: Augmentor) -> Self {
+        self.shared_group.args.push(args);
+        self
+    }
+
+    /// Register an [`Augmentor`] that adds subcommands to both the CLI and the
+    /// interactive shell. This is where most commands belong.
+    pub fn shared_cmds(mut self, cmds: Augmentor) -> Self {
+        self.shared_group.cmds.push(cmds);
+        self
+    }
+
+    /// Register a [`Handler`] for commands available in both the CLI and the
+    /// interactive shell.
+    ///
+    /// Mode-specific handlers ([`cli_handler`](Self::cli_handler),
+    /// [`shell_handler`](Self::shell_handler)) run first.
+    pub fn shared_handler(mut self, handler: Handler) -> Self {
+        self.shared_group.hnds.push(handler);
+        self
+    }
+
+    /// Register an [`Augmentor`] that adds arguments to the CLI command only.
     pub fn cli_args(mut self, args: Augmentor) -> Self {
         self.cli_group.args.push(args);
         self
     }
 
-    /// Register an [`Augmentor`] that adds subcommands to the CLI command.
+    /// Register an [`Augmentor`] that adds subcommands to the CLI command only.
     pub fn cli_cmds(mut self, cmds: Augmentor) -> Self {
         self.cli_group.cmds.push(cmds);
         self
     }
 
-    /// Register a [`Handler`] for CLI-mode commands.
+    /// Register a [`Handler`] for CLI-only commands.
     pub fn cli_handler(mut self, handler: Handler) -> Self {
         self.cli_group.hnds.push(handler);
         self
     }
 
-    /// Register an [`Augmentor`] that adds arguments to interactive shell commands.
+    /// Register an [`Augmentor`] that adds arguments to the interactive shell only.
     pub fn shell_args(mut self, args: Augmentor) -> Self {
         self.shell_group.args.push(args);
         self
     }
 
-    /// Register an [`Augmentor`] that adds subcommands to the interactive shell.
+    /// Register an [`Augmentor`] that adds subcommands to the interactive shell only.
     pub fn shell_cmds(mut self, cmds: Augmentor) -> Self {
         self.shell_group.cmds.push(cmds);
         self
     }
 
-    /// Register a [`Handler`] for interactive shell commands.
+    /// Register a [`Handler`] for interactive-shell-only commands.
     pub fn shell_handler(mut self, handler: Handler) -> Self {
         self.shell_group.hnds.push(handler);
         self
@@ -500,15 +551,7 @@ impl ShellConfig {
     /// Build the configured shell and return it as an `Arc<dyn Shell>`.
     #[must_use]
     pub fn build(self) -> Arc<dyn Shell + 'static> {
-        BasicShell::new(
-            self.name,
-            self.pkg_name,
-            self.version,
-            self.shell_group,
-            self.cli_group,
-            self.vfs_lookup,
-            self.init_tracing,
-        )
+        BasicShell::new(self)
     }
 }
 
@@ -785,6 +828,96 @@ mod tests {
         assert!(DRY_RUN_SEEN.load(Ordering::SeqCst) >= 1);
     }
 
+    // -- Shared command list -----------------------------------------------
+
+    #[derive(Subcommand)]
+    enum SharedTestCmds {
+        Greet,
+    }
+
+    #[derive(Subcommand)]
+    enum CliOnlyTestCmds {
+        CliOnly,
+    }
+
+    #[derive(Subcommand)]
+    enum ShellOnlyTestCmds {
+        ShellOnly,
+    }
+
+    #[test]
+    fn shared_cmds_run_from_cli() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let handler: Handler = Arc::new(|_, m| match SharedTestCmds::from_arg_matches(m) {
+            Ok(SharedTestCmds::Greet) => {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                HANDLER_SUCCESS
+            }
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        let sh = config("shared")
+            .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+            .shared_handler(handler)
+            .build();
+        let result = sh.run_args(&[os("shared"), os("greet")]);
+        assert!(matches!(result, Ok(code) if code == ExitCode::SUCCESS));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shared_args_apply_to_cli() {
+        let sh = config("sharedargs")
+            .shared_args(Arc::new(ExtraArgs::augment_args))
+            .build();
+        let result = sh.run_args(&[os("sharedargs"), os("--dry-run"), os("version")]);
+        assert!(matches!(result, Ok(code) if code == ExitCode::SUCCESS));
+    }
+
+    #[test]
+    fn shell_cmds_not_on_cli() {
+        let sh = config("shellonly")
+            .shell_cmds(Arc::new(ShellOnlyTestCmds::augment_subcommands))
+            .build();
+        let result = sh.run_args(&[os("shellonly"), os("shell-only")]);
+        assert!(matches!(result, Ok(code) if code == ExitCode::from(2)));
+    }
+
+    fn subcommand_names(cmd: &Command) -> Vec<String> {
+        cmd.get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn build_shell_cmd_has_shared_and_shell_not_cli() {
+        let sh = build_basic_shell(
+            config("groups")
+                .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+                .cli_cmds(Arc::new(CliOnlyTestCmds::augment_subcommands))
+                .shell_cmds(Arc::new(ShellOnlyTestCmds::augment_subcommands)),
+        );
+        let shell = subcommand_names(&sh.build_shell_cmd());
+        for name in ["version", "exit", "greet", "shell-only"] {
+            assert!(
+                shell.iter().any(|n| n == name),
+                "prompt lacks {name}: {shell:?}"
+            );
+        }
+        for name in ["shell", "cli-only"] {
+            assert!(
+                !shell.iter().any(|n| n == name),
+                "prompt has {name}: {shell:?}"
+            );
+        }
+        let cli = subcommand_names(&sh.build_cmd());
+        for name in ["version", "shell", "greet", "cli-only"] {
+            assert!(cli.iter().any(|n| n == name), "CLI lacks {name}: {cli:?}");
+        }
+        for name in ["exit", "shell-only"] {
+            assert!(!cli.iter().any(|n| n == name), "CLI has {name}: {cli:?}");
+        }
+    }
+
     // -- VFS integration ---------------------------------------------------
 
     #[test]
@@ -879,15 +1012,7 @@ mod tests {
     // -- Concurrent VFS access ---------------------------------------------
 
     fn build_basic_shell(cfg: ShellConfig) -> Arc<BasicShell> {
-        BasicShell::new(
-            cfg.name,
-            cfg.pkg_name,
-            cfg.version,
-            cfg.shell_group,
-            cfg.cli_group,
-            cfg.vfs_lookup,
-            cfg.init_tracing,
-        )
+        BasicShell::new(cfg)
     }
 
     #[test]
