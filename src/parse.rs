@@ -35,7 +35,8 @@ pub enum ShellParseError {
 ///
 /// This is a thin wrapper around [`shell_parse_arg_bytes`] — see that
 /// function for full documentation on parsing behaviour and supported
-/// escape sequences.
+/// escape sequences. Use [`shell_parse_arg_bytes`] when you need the raw
+/// bytes on all platforms.
 ///
 /// # Errors
 ///
@@ -52,12 +53,6 @@ pub enum ShellParseError {
 /// assert_eq!(shell_parse_arg(r"\u{1f980}")?, "🦀");
 /// # Ok::<(), ShellParseError>(())
 /// ```
-/// Convenience wrapper around [`shell_parse_arg_bytes`] that converts the
-/// result to an [`OsString`].
-///
-/// On Windows, returns [`ShellParseError::InvalidUtf8`] if the byte sequence
-/// cannot be represented as an `OsString` (e.g. a bare `\xFF`).
-/// Use [`shell_parse_arg_bytes`] when you need the raw bytes on all platforms.
 pub fn shell_parse_arg(input: &str) -> Result<OsString, ShellParseError> {
     let bytes = shell_parse_arg_bytes(input)?;
     OsString::from_io_vec(bytes).ok_or(ShellParseError::InvalidUtf8)
@@ -96,7 +91,7 @@ pub fn shell_parse_arg_bytes(input: &str) -> Result<Vec<u8>, ShellParseError> {
     let mut output = Vec::with_capacity(input.len());
     while let Some(c) = chars.next() {
         match c {
-            '\\' => parse_backslash_escape(&mut chars, &mut output, true)?,
+            '\\' => parse_backslash_escape(&mut chars, &mut output)?,
             _ => push_char(&mut output, c),
         }
     }
@@ -114,7 +109,7 @@ fn shell_parse_arg_inner(
     while let Some(c) = chars.next() {
         match c {
             '"' => return Ok(true),
-            '\\' => parse_backslash_escape(chars, output, true)?,
+            '\\' => parse_backslash_escape(chars, output)?,
             _ => push_char(output, c),
         }
     }
@@ -163,7 +158,10 @@ pub fn shell_parse_line(input: &str) -> Result<Vec<OsString>, ShellParseError> {
 /// - **Unquoted words** split on whitespace
 /// - **Single quotes** (`'...'`): everything inside is literal, no escape processing
 /// - **Double quotes** (`"..."`): allows escape sequences; unknown `\X` is kept as `\X`
-/// - **Backslash escapes** (in unquoted and double-quoted contexts):
+/// - **Unquoted backslash**: `\X` is a literal `X` for any character, as in
+///   POSIX shells, so `\n` is `n` and `\ ` is a space inside the word.
+///   Write `"\n"` for a newline.
+/// - **Escape sequences** (inside double quotes, and in [`shell_parse_arg`]):
 ///   - `\\`, `\'`, `\"`, `\$`, `` \` ``, `\ ` (literal versions)
 ///   - `\a` (bell), `\b` (backspace), `\e`/`\E` (escape 0x1B), `\f` (form feed),
 ///     `\n` (newline), `\r` (carriage return), `\t` (tab), `\v` (vertical tab)
@@ -182,10 +180,14 @@ pub fn shell_parse_line(input: &str) -> Result<Vec<OsString>, ShellParseError> {
 ///
 /// ```
 /// # use esh::{shell_parse_line_bytes, ShellParseError};
-/// let words = shell_parse_line_bytes(r"\x41\x42\x43")?;
+/// let words = shell_parse_line_bytes(r#""\x41\x42\x43""#)?;
 /// assert_eq!(words, vec![b"ABC".to_vec()]);
 ///
-/// let words = shell_parse_line_bytes(r"\xFF")?;
+/// // Outside quotes, a backslash just takes the next character literally.
+/// let words = shell_parse_line_bytes(r"\version")?;
+/// assert_eq!(words, vec![b"version".to_vec()]);
+///
+/// let words = shell_parse_line_bytes(r#""\xFF""#)?;
 /// assert_eq!(words, vec![vec![0xFF]]);
 /// # Ok::<(), ShellParseError>(())
 /// ```
@@ -268,13 +270,17 @@ fn split_line(input: &str) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
                         return Err(ShellParseError::UnmatchedDoubleQuote);
                     }
                 }
-                '\\' => {
-                    in_word = true;
-                    if chars.peek() != Some(&'\n') {
+                // Unquoted, a backslash takes the next character literally;
+                // before a newline it is a line continuation.
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some(next) => {
+                        in_word = true;
                         word_quoted = true;
+                        push_char(&mut current, next);
                     }
-                    parse_backslash_escape(&mut chars, &mut current, false)?;
-                }
+                    None => return Err(ShellParseError::TrailingBackslash),
+                },
                 '#' if !in_word => {
                     break;
                 }
@@ -332,17 +338,17 @@ const fn hex_digit(c: char) -> Option<u8> {
     }
 }
 
-/// Parse a backslash escape sequence, consuming characters from `chars` and
+/// Parse a backslash escape sequence inside double quotes (or in
+/// [`shell_parse_arg_bytes`]), consuming characters from `chars` and
 /// appending the result to `output`.
 ///
-/// When `in_double_quotes` is true, an unrecognised `\X` is preserved as the
-/// two characters `\X` (POSIX double-quote semantics).  When false (unquoted),
-/// an unrecognised `\X` produces just `X` (POSIX unquoted semantics).
+/// An unrecognised `\X` is preserved as the two characters `\X` (POSIX
+/// double-quote semantics). Unquoted backslashes are handled in
+/// [`split_line`].
 #[inline]
 fn parse_backslash_escape(
     chars: &mut Peekable<Chars>,
     output: &mut Vec<u8>,
-    in_double_quotes: bool,
 ) -> Result<(), ShellParseError> {
     let next = chars.next().ok_or(ShellParseError::TrailingBackslash)?;
 
@@ -441,13 +447,9 @@ fn parse_backslash_escape(
         }
 
         // ---- fallback ------------------------------------------------------
+        // POSIX: in double quotes, unknown \X is kept literally as \X
         other => {
-            if in_double_quotes {
-                // POSIX: in double quotes, unknown \X is kept literally as \X
-                output.push(b'\\');
-            }
-            // POSIX: in unquoted context, \ quotes the next character;
-            // in double quotes, the backslash is already emitted above.
+            output.push(b'\\');
             push_char(output, other);
         }
     }
@@ -595,66 +597,103 @@ mod tests {
 
     #[test]
     fn simple_escapes() {
-        assert_eq!(shell_parse_line(r"\a").unwrap(), vec!["\x07"]);
-        assert_eq!(shell_parse_line(r"\b").unwrap(), vec!["\x08"]);
-        assert_eq!(shell_parse_line(r"\e").unwrap(), vec!["\x1B"]);
-        assert_eq!(shell_parse_line(r"\E").unwrap(), vec!["\x1B"]);
-        assert_eq!(shell_parse_line(r"\f").unwrap(), vec!["\x0C"]);
-        assert_eq!(shell_parse_line(r"\n").unwrap(), vec!["\n"]);
-        assert_eq!(shell_parse_line(r"\r").unwrap(), vec!["\r"]);
-        assert_eq!(shell_parse_line(r"\t").unwrap(), vec!["\t"]);
-        assert_eq!(shell_parse_line(r"\v").unwrap(), vec!["\x0B"]);
+        assert_eq!(shell_parse_line(r#""\a""#).unwrap(), vec!["\x07"]);
+        assert_eq!(shell_parse_line(r#""\b""#).unwrap(), vec!["\x08"]);
+        assert_eq!(shell_parse_line(r#""\e""#).unwrap(), vec!["\x1B"]);
+        assert_eq!(shell_parse_line(r#""\E""#).unwrap(), vec!["\x1B"]);
+        assert_eq!(shell_parse_line(r#""\f""#).unwrap(), vec!["\x0C"]);
+        assert_eq!(shell_parse_line(r#""\n""#).unwrap(), vec!["\n"]);
+        assert_eq!(shell_parse_line(r#""\r""#).unwrap(), vec!["\r"]);
+        assert_eq!(shell_parse_line(r#""\t""#).unwrap(), vec!["\t"]);
+        assert_eq!(shell_parse_line(r#""\v""#).unwrap(), vec!["\x0B"]);
         assert_eq!(shell_parse_line(r"\\").unwrap(), vec!["\\"]);
         assert_eq!(shell_parse_line(r"\'").unwrap(), vec!["'"]);
         assert_eq!(shell_parse_line(r#"\""#).unwrap(), vec!["\""]);
     }
 
     #[test]
+    fn unquoted_backslash_is_literal() {
+        assert_eq!(shell_parse_line(r"\version").unwrap(), vec!["version"]);
+        assert_eq!(shell_parse_line(r"a\tb").unwrap(), vec!["atb"]);
+        assert_eq!(
+            shell_parse_line(r"\x41 \u{41} \0101").unwrap(),
+            vec!["x41", "u{41}", "0101"]
+        );
+        assert_eq!(
+            shell_parse_line(r"\$HOME \#x").unwrap(),
+            vec!["$HOME", "#x"]
+        );
+        assert_eq!(shell_parse_line("\\é").unwrap(), vec!["é"]);
+    }
+
+    #[test]
+    fn unquoted_trailing_backslash_is_an_error() {
+        assert_eq!(
+            shell_parse_line(r"abc\"),
+            Err(ShellParseError::TrailingBackslash)
+        );
+    }
+
+    #[test]
+    fn escapes_work_in_double_quotes() {
+        assert_eq!(
+            shell_parse_line(r#""a\tb" "\version""#).unwrap(),
+            vec!["a\tb", "\x0Bersion"]
+        );
+    }
+
+    #[test]
     fn octal_escape() {
         // \0101 = 'A' (65 decimal)
-        assert_eq!(shell_parse_line(r"\0101").unwrap(), vec!["A"]);
+        assert_eq!(shell_parse_line(r#""\0101""#).unwrap(), vec!["A"]);
     }
 
     #[test]
     fn octal_max() {
-        assert_eq!(shell_parse_line_bytes(r"\0377").unwrap(), vec![vec![0xFF]],);
+        assert_eq!(
+            shell_parse_line_bytes(r#""\0377""#).unwrap(),
+            vec![vec![0xFF]],
+        );
     }
 
     #[test]
     fn octal_overflow_stops_early() {
         // \0777: first two digits give \077 = 63 = '?', third '7' would
         // push to 511 which overflows u8, so it stays as literal text.
-        assert_eq!(shell_parse_line(r"\0777").unwrap(), vec!["?7"]);
+        assert_eq!(shell_parse_line(r#""\0777""#).unwrap(), vec!["?7"]);
     }
 
     #[test]
     fn octal_nul() {
-        assert_eq!(shell_parse_line(r"\0").unwrap(), vec!["\0"]);
+        assert_eq!(shell_parse_line(r#""\0""#).unwrap(), vec!["\0"]);
     }
 
     // ---- hex escape --------------------------------------------------------
 
     #[test]
     fn hex_escape() {
-        assert_eq!(shell_parse_line(r"\x41\x42\x43").unwrap(), vec!["ABC"]);
+        assert_eq!(shell_parse_line(r#""\x41\x42\x43""#).unwrap(), vec!["ABC"]);
     }
 
     #[test]
     fn hex_escape_single_digit() {
-        assert_eq!(shell_parse_line(r"\xA").unwrap(), vec!["\n"]); // 0x0A = newline
+        assert_eq!(shell_parse_line(r#""\xA""#).unwrap(), vec!["\n"]); // 0x0A = newline
     }
 
     #[test]
     fn hex_escape_invalid() {
         assert_eq!(
-            shell_parse_line(r"\xZZ"),
+            shell_parse_line(r#""\xZZ""#),
             Err(ShellParseError::InvalidHexEscape),
         );
     }
 
     #[test]
     fn hex_escape_high_byte_in_split() {
-        assert_eq!(shell_parse_line_bytes(r"\xFF").unwrap(), vec![vec![0xFF]],);
+        assert_eq!(
+            shell_parse_line_bytes(r#""\xFF""#).unwrap(),
+            vec![vec![0xFF]],
+        );
     }
 
     // ---- hex escape via shell_parse_arg --------------------------------
@@ -676,18 +715,18 @@ mod tests {
 
     #[test]
     fn unicode_escape_ascii() {
-        assert_eq!(shell_parse_line(r"\u{41}").unwrap(), vec!["A"]);
+        assert_eq!(shell_parse_line(r#""\u{41}""#).unwrap(), vec!["A"]);
     }
 
     #[test]
     fn unicode_escape_emoji() {
-        assert_eq!(shell_parse_line(r"\u{1f980}").unwrap(), vec!["🦀"]);
+        assert_eq!(shell_parse_line(r#""\u{1f980}""#).unwrap(), vec!["🦀"]);
     }
 
     #[test]
     fn unicode_escape_missing_brace() {
         assert_eq!(
-            shell_parse_line(r"\u0041"),
+            shell_parse_line(r#""\u0041""#),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -695,7 +734,7 @@ mod tests {
     #[test]
     fn unicode_escape_empty_braces() {
         assert_eq!(
-            shell_parse_line(r"\u{}"),
+            shell_parse_line(r#""\u{}""#),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -703,7 +742,7 @@ mod tests {
     #[test]
     fn unicode_escape_too_many_digits() {
         assert_eq!(
-            shell_parse_line(r"\u{1234567}"),
+            shell_parse_line(r#""\u{1234567}""#),
             Err(ShellParseError::InvalidUnicodeEscape),
         );
     }
@@ -711,7 +750,7 @@ mod tests {
     #[test]
     fn unicode_escape_invalid_code_point() {
         assert_eq!(
-            shell_parse_line(r"\u{D800}"),
+            shell_parse_line(r#""\u{D800}""#),
             Err(ShellParseError::InvalidUnicodeCodePoint(0xD800)),
         );
     }
@@ -862,14 +901,17 @@ mod tests {
     #[test]
     fn max_length_unicode() {
         // \u{10FFFF} is the maximum valid Unicode code point
-        assert_eq!(shell_parse_line(r"\u{10FFFF}").unwrap(), vec!["\u{10FFFF}"],);
+        assert_eq!(
+            shell_parse_line(r#""\u{10FFFF}""#).unwrap(),
+            vec!["\u{10FFFF}"],
+        );
     }
 
     #[test]
     fn octal_overflow_all_digits() {
         // \0400 would be 256, which overflows u8. Only \040 (32, space) is
         // consumed; the trailing '0' is literal.
-        assert_eq!(shell_parse_line(r"\0400").unwrap(), vec![" 0"]);
+        assert_eq!(shell_parse_line(r#""\0400""#).unwrap(), vec![" 0"]);
     }
 
     #[test]
@@ -925,7 +967,7 @@ mod tests {
     #[test]
     fn shell_parse_line_high_byte_word() {
         use std::os::unix::ffi::OsStrExt;
-        let words = shell_parse_line(r"\xFF \xFE").unwrap();
+        let words = shell_parse_line(r#""\xFF" "\xFE""#).unwrap();
         assert_eq!(words.len(), 2);
         assert_eq!(words[0].as_os_str().as_bytes(), &[0xFF]);
         assert_eq!(words[1].as_os_str().as_bytes(), &[0xFE]);

@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::alias::{self, Aliases};
 use crate::parse::CommandLine;
@@ -595,14 +595,10 @@ impl Shell for BasicShell {
     }
 
     fn run(&self) -> Result<ExitCode, ShellError> {
-        let mut args: Vec<OsString> = Vec::new();
-        for arg in std::env::args() {
-            let parsed = crate::parse::shell_parse_arg(&arg).unwrap_or_else(|e| {
-                warn!("failed to parse argument {:?}: {e}, using raw value", arg);
-                OsString::from(&arg)
-            });
-            args.push(parsed);
-        }
+        // The calling shell has already handled quotes and escapes, so the
+        // arguments are used as they are. `args_os` doesn't panic on
+        // arguments that aren't valid UTF-8, as `args` would.
+        let args: Vec<OsString> = std::env::args_os().collect();
         self.run_args(&args)
     }
 

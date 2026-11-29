@@ -361,8 +361,39 @@ fn shell_quoted_command_skips_alias() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
-        .write_stdin("alias version='version --bogus'\n'version'\n\"version\"\nver\"sion\"\n")
+        .write_stdin(
+            "alias version='version --bogus'\n'version'\n\"version\"\nver\"sion\"\n\\version\n",
+        )
         .assert()
         .success()
-        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")).count(3));
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")).count(4));
+}
+
+// -- command-line arguments --------------------------------------------------
+
+#[test]
+#[cfg(unix)]
+fn args_are_used_as_given() {
+    // The calling shell already handled escapes; esh must not apply them a
+    // second time, so a folder named `a\tb` (backslash, t) is found as is.
+    // Read as a tab, the folder wouldn't exist and `-p` would fail.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let sub = dir.path().join(r"a\tb");
+    std::fs::create_dir(&sub).unwrap();
+    esh()
+        .args(["-p", sub.to_str().unwrap(), "pwd"])
+        .assert()
+        .success();
+}
+
+#[test]
+#[cfg(unix)]
+fn non_utf8_argument_is_an_error_not_a_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    esh()
+        .arg(OsStr::from_bytes(b"\xFFbogus"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("panicked").not());
 }
