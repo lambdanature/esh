@@ -190,6 +190,42 @@ pub fn shell_parse_line(input: &str) -> Result<Vec<OsString>, ShellParseError> {
 /// # Ok::<(), ShellParseError>(())
 /// ```
 pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseError> {
+    split_line(input).map(|(words, _)| words)
+}
+
+/// A line split into words, ready for alias expansion and dispatch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandLine {
+    /// The words, as [`shell_parse_line`] returns them.
+    pub words: Vec<OsString>,
+    /// Whether any part of the first word was quoted or escaped (`'ll'`,
+    /// `"ll"`, `\ll`, `l'l'`). Such a word is never looked up as an alias,
+    /// as in bash and zsh. A line continuation (`\` + newline) doesn't count.
+    pub first_word_quoted: bool,
+}
+
+/// Split a line like [`shell_parse_line`], and also report whether the
+/// first word was quoted or escaped.
+///
+/// # Errors
+///
+/// The same as [`shell_parse_line`].
+pub fn parse_command_line(input: &str) -> Result<CommandLine, ShellParseError> {
+    let (words, first_word_quoted) = split_line(input)?;
+    let words = words
+        .into_iter()
+        .map(|w| OsString::from_io_vec(w).ok_or(ShellParseError::InvalidUtf8))
+        .collect::<Result<_, _>>()?;
+    Ok(CommandLine {
+        words,
+        first_word_quoted,
+    })
+}
+
+/// The word splitter behind [`shell_parse_line_bytes`] and
+/// [`parse_command_line`]: the words, and whether any part of the first
+/// word was quoted or escaped.
+fn split_line(input: &str) -> Result<(Vec<Vec<u8>>, bool), ShellParseError> {
     enum State {
         Normal,
         SingleQuoted,
@@ -200,6 +236,9 @@ pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseErr
     // finished word is copied out at its exact size.
     let mut current: Vec<u8> = Vec::with_capacity(input.len());
     let mut in_word = false;
+    // Whether any part of `current` was quoted or escaped.
+    let mut word_quoted = false;
+    let mut first_word_quoted = false;
     let mut chars = input.chars().peekable();
     let mut state = State::Normal;
 
@@ -208,23 +247,32 @@ pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseErr
             State::Normal => match c {
                 ' ' | '\t' | '\n' | '\r' => {
                     if in_word {
+                        if words.is_empty() {
+                            first_word_quoted = word_quoted;
+                        }
                         words.push(current.clone());
                         current.clear();
                         in_word = false;
+                        word_quoted = false;
                     }
                 }
                 '\'' => {
                     in_word = true;
+                    word_quoted = true;
                     state = State::SingleQuoted;
                 }
                 '"' => {
                     in_word = true;
+                    word_quoted = true;
                     if !shell_parse_arg_inner(&mut chars, &mut current)? {
                         return Err(ShellParseError::UnmatchedDoubleQuote);
                     }
                 }
                 '\\' => {
                     in_word = true;
+                    if chars.peek() != Some(&'\n') {
+                        word_quoted = true;
+                    }
                     parse_backslash_escape(&mut chars, &mut current, false)?;
                 }
                 '#' if !in_word => {
@@ -251,10 +299,13 @@ pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseErr
     }
 
     if in_word {
+        if words.is_empty() {
+            first_word_quoted = word_quoted;
+        }
         words.push(current);
     }
 
-    Ok(words)
+    Ok((words, first_word_quoted))
 }
 
 /// Append the UTF-8 encoding of `c` to a byte buffer.
@@ -886,5 +937,54 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let os = shell_parse_arg(r"\x00").unwrap();
         assert_eq!(os.as_os_str().as_bytes(), &[0x00]);
+    }
+
+    // ---- parse_command_line ------------------------------------------------
+
+    fn first_quoted(line: &str) -> bool {
+        parse_command_line(line).unwrap().first_word_quoted
+    }
+
+    #[test]
+    fn command_line_words_match_shell_parse_line() {
+        for line in ["ll 'a b' c", r#""x" \y"#, "", "  # comment", "l\\\nl"] {
+            assert_eq!(
+                parse_command_line(line).unwrap().words,
+                shell_parse_line(line).unwrap(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_line_plain_first_word_is_not_quoted() {
+        assert!(!first_quoted("ll"));
+        assert!(!first_quoted("ll 'x' \"y\" \\z"));
+        assert!(!first_quoted(""));
+        assert!(!first_quoted("# just a comment"));
+    }
+
+    #[test]
+    fn command_line_any_quoting_marks_first_word() {
+        for line in [
+            "'ll'", "\"ll\"", r"\ll", "l'l'", "l\"l\" x", "'' x", r"l\ l",
+        ] {
+            assert!(first_quoted(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn command_line_continuation_is_not_quoting() {
+        let line = parse_command_line("l\\\nl x").unwrap();
+        assert_eq!(line.words, ["ll", "x"]);
+        assert!(!line.first_word_quoted);
+    }
+
+    #[test]
+    fn command_line_reports_errors() {
+        assert_eq!(
+            parse_command_line("'oops"),
+            Err(ShellParseError::UnmatchedSingleQuote)
+        );
     }
 }

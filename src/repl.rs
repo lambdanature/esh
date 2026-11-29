@@ -1,8 +1,8 @@
 //! The interactive prompt: line sources and the read–parse–dispatch loop.
 
-use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 
+use crate::parse::CommandLine;
 use crate::shell::ShellError;
 
 /// Longest line the prompt accepts, in bytes (without the newline).
@@ -309,6 +309,9 @@ mod editors {
 /// Read lines from `src`, split each into words and hand them to `dispatch`,
 /// until end of input or [`LoopStep::Exit`].
 ///
+/// `dispatch` also learns whether the first word was quoted, which keeps it
+/// from being expanded as an alias.
+///
 /// Bad lines and failing commands are reported on stderr as `<name>: <error>`
 /// and the loop goes on, except [`ShellError::Fatal`] (from `die!`), which
 /// ends it. Returns `Ok(true)` if every line succeeded.
@@ -321,7 +324,7 @@ pub fn run_loop(
     src: &mut dyn LineSource,
     prompt: &str,
     name: &str,
-    mut dispatch: impl FnMut(&[OsString]) -> Result<LoopStep, ShellError>,
+    mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
 ) -> Result<bool, ShellError> {
     let mut all_ok = true;
     loop {
@@ -339,19 +342,19 @@ pub fn run_loop(
             src.add_history(&line);
         }
 
-        let words = match crate::parse::shell_parse_line(&line) {
-            Ok(words) => words,
+        let cmd_line = match crate::parse::parse_command_line(&line) {
+            Ok(cmd_line) => cmd_line,
             Err(e) => {
                 eprintln!("{name}: {e}");
                 all_ok = false;
                 continue;
             }
         };
-        if words.is_empty() {
+        if cmd_line.words.is_empty() {
             continue;
         }
 
-        match dispatch(&words) {
+        match dispatch(&cmd_line) {
             Ok(LoopStep::Continue) => {}
             Ok(LoopStep::Failed) => all_ok = false,
             Ok(LoopStep::Exit) => return Ok(all_ok),
@@ -370,6 +373,7 @@ pub fn run_loop(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::ffi::OsString;
     use std::io::Cursor;
 
     struct VecSource(VecDeque<Result<Option<String>, ShellError>>);
@@ -394,8 +398,8 @@ mod tests {
     fn loop_dispatches_each_line() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a b", "c 'd e'"]);
-        let ok = run_loop(&mut src, "t> ", "t", |w| {
-            seen.push(words(w));
+        let ok = run_loop(&mut src, "t> ", "t", |l| {
+            seen.push(words(&l.words));
             Ok(LoopStep::Continue)
         });
         assert!(ok.unwrap());
@@ -418,8 +422,8 @@ mod tests {
     fn loop_stops_on_exit() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a", "exit", "b"]);
-        let ok = run_loop(&mut src, "t> ", "t", |w| {
-            let w = words(w);
+        let ok = run_loop(&mut src, "t> ", "t", |l| {
+            let w = words(&l.words);
             let step = if w == ["exit"] {
                 LoopStep::Exit
             } else {
@@ -436,9 +440,9 @@ mod tests {
     fn loop_continues_after_error() {
         let mut calls = 0;
         let mut src = VecSource::lines(&["bad", "good"]);
-        let ok = run_loop(&mut src, "t> ", "t", |w| {
+        let ok = run_loop(&mut src, "t> ", "t", |l| {
             calls += 1;
-            if words(w) == ["bad"] {
+            if words(&l.words) == ["bad"] {
                 Err(ShellError::Internal("boom".into()))
             } else {
                 Ok(LoopStep::Continue)

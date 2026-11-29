@@ -8,7 +8,7 @@
 - **Shared command list.** New `ShellConfig::shared_args`, `shared_cmds` and `shared_handler` register commands for both the command line and the prompt. `version` and `pwd` are now shared.
 - **Line editors.** New Cargo features `rustyline` (on by default) and `reedline` (off). With both, users pick with `shell --line-editor` or `<NAME>_LINE_EDITOR`.
 - **New `ShellError::InvalidInput`** for a rejected line of prompt input.
-- **Aliases.** At the prompt, `alias ll='ls -l'` makes `ll foo` run `ls -l foo`; `alias` lists them, `alias NAME` shows one and `unalias NAME` (or `unalias -a`) removes them. Programs can ship aliases with `ShellConfig::alias`; these also work as the first argument on the command line. Only the first word is expanded, and an alias is never expanded inside its own expansion, so `ls='ls -F'` works and aliases can't loop.
+- **Aliases.** At the prompt, `alias ll='ls -l'` makes `ll foo` run `ls -l foo`; `alias` lists them, `alias NAME` shows one and `unalias NAME` (or `unalias -a`) removes them. Programs can ship aliases with `ShellConfig::alias`; these also work as the first argument on the command line. Only the first word is expanded, and an alias is never expanded inside its own expansion, so `ls='ls -F'` works and aliases can't loop. Quoting any part of a command name (`'ls'`, `l's'`) runs the command itself instead of the alias (#34).
 
 ### Changes
 

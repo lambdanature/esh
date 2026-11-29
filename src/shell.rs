@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tracing::{info, warn};
 
 use crate::alias::{self, Aliases};
+use crate::parse::CommandLine;
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
 
 /// Errors returned by shell operations.
@@ -428,8 +429,8 @@ impl BasicShell {
         let mut cmd = self.build_shell_cmd();
         let prompt = format!("{}> ", self.name);
 
-        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, |words| {
-            let words = self.lock_aliases()?.expand(words)?;
+        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, |line| {
+            let words = self.lock_aliases()?.expand(line)?;
             if words.is_empty() {
                 return Ok(LoopStep::Continue);
             }
@@ -571,7 +572,11 @@ impl Shell for BasicShell {
         let args = match args.split_first() {
             Some((program, rest)) => {
                 let mut expanded = vec![program.clone()];
-                expanded.extend(self.config_aliases.expand(rest)?);
+                // The calling shell already removed any quotes, so nothing is quoted.
+                expanded.extend(self.config_aliases.expand(&CommandLine {
+                    words: rest.to_vec(),
+                    first_word_quoted: false,
+                })?);
                 expanded
             }
             None => Vec::new(),
@@ -1109,6 +1114,19 @@ mod tests {
             repl(&sh, "alias nothing=''\nnothing\nnothing greet\n", false).expect("repl failed");
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_quoted_command_skips_alias() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        // `greet` now runs ping, unless any part of it is quoted.
+        let script = "alias greet=ping\n'greet'\n\\greet\ngr'eet'\ngreet\n";
+        let code = repl(&sh, script, false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 3);
+        assert_eq!(P.load(Ordering::SeqCst), 1);
     }
 
     fn aliased_shell(greets: &'static AtomicUsize, cfg: ShellConfig) -> Arc<BasicShell> {

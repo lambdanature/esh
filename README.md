@@ -159,6 +159,11 @@ them. Only the first word of a line is expanded. An alias may use other aliases
 and may reuse the name of the command it wraps (`alias ls='ls -F'`): an alias is
 never expanded inside its own expansion, so aliases can't loop.
 
+To run a command an alias has replaced, quote any part of its name:
+`'ls'`, `"ls"` or `l's'` run `ls` itself, as in bash and zsh. A backslash works
+too (`\ls`), but only for names whose first letter isn't an escape character:
+`\version` is a vertical tab followed by `ersion`, so quotes are the safer choice.
+
 Programs can ship aliases of their own:
 
 ```rust

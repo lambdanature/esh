@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
-use crate::parse::shell_parse_line;
+use crate::parse::{parse_command_line, shell_parse_line, CommandLine};
 use crate::shell::ShellError;
 
 /// A table of aliases, sorted by name.
@@ -48,31 +48,39 @@ impl Aliases {
         self.0.iter().map(|(n, b)| (n.as_str(), b.as_str()))
     }
 
-    /// Replace the first word of `words` while it is an alias.
+    /// Replace the first word of `line` while it is an alias.
     ///
     /// The result of an expansion is checked again, so one alias can refer
     /// to another, but an alias is never expanded inside its own expansion:
     /// `ls='ls -F'` works and `a='b'`, `b='a'` can't loop. Only the first
-    /// word is looked at. The result can be empty (an alias with an empty
+    /// word is looked at, and not at all if any part of it was quoted
+    /// (`'ll'`, `\ll`), as in bash; that holds for the first word of an
+    /// alias body too. An alias with an empty body ends expansion, so the
+    /// word after it is not looked up. The result can be empty (an empty
     /// body and no further words).
     ///
     /// # Errors
     ///
     /// Returns [`ShellError::InvalidInput`] if an alias body can't be split
     /// into words.
-    pub fn expand(&self, words: &[OsString]) -> Result<Vec<OsString>, ShellError> {
-        let mut words = words.to_vec();
+    pub fn expand(&self, line: &CommandLine) -> Result<Vec<OsString>, ShellError> {
+        let mut words = line.words.clone();
+        let mut quoted = line.first_word_quoted;
         let mut used = BTreeSet::new();
         while let Some((name, body)) = words
             .first()
+            .filter(|_| !quoted)
             .and_then(|w| w.to_str())
             .and_then(|w| self.0.get_key_value(w))
         {
             if !used.insert(name.as_str()) {
                 break;
             }
-            let mut expanded = shell_parse_line(body)
+            let body = parse_command_line(body)
                 .map_err(|e| ShellError::InvalidInput(format!("alias {name}: {e}")))?;
+            // After an empty body, the next word was never in command position.
+            quoted = body.first_word_quoted || body.words.is_empty();
+            let mut expanded = body.words;
             expanded.extend(words.into_iter().skip(1));
             words = expanded;
         }
@@ -123,8 +131,7 @@ mod tests {
     }
 
     fn expand(a: &Aliases, line: &str) -> Vec<String> {
-        let words = shell_parse_line(line).unwrap();
-        a.expand(&words)
+        a.expand(&parse_command_line(line).unwrap())
             .unwrap()
             .into_iter()
             .map(|w| w.into_string().unwrap())
@@ -179,6 +186,29 @@ mod tests {
         let a = table(&[("nothing", "")]);
         assert_eq!(expand(&a, "nothing"), Vec::<String>::new());
         assert_eq!(expand(&a, "nothing ls"), ["ls"]);
+    }
+
+    #[test]
+    fn quoted_first_word_is_not_expanded() {
+        let a = table(&[("ll", "ls -l")]);
+        for line in ["'ll' x", "\"ll\" x", r"\ll x", "l'l' x"] {
+            assert_eq!(expand(&a, line), ["ll", "x"], "{line:?}");
+        }
+        assert_eq!(expand(&a, "ll 'x'"), ["ls", "-l", "x"]);
+    }
+
+    #[test]
+    fn quoted_first_word_in_body_is_not_expanded() {
+        let a = table(&[("a", "'b' 1"), ("b", "c 2")]);
+        assert_eq!(expand(&a, "a"), ["b", "1"]);
+        let a = table(&[("a", "b 1"), ("b", "c 2")]);
+        assert_eq!(expand(&a, "a"), ["c", "2", "1"]);
+    }
+
+    #[test]
+    fn empty_body_stops_expansion() {
+        let a = table(&[("nothing", ""), ("ll", "ls -l")]);
+        assert_eq!(expand(&a, "nothing ll"), ["ll"]);
     }
 
     #[test]
