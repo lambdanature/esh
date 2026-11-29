@@ -147,7 +147,7 @@ mod tests {
     fn no_alias_leaves_words_alone() {
         let a = table(&[("ll", "ls -l")]);
         assert_eq!(expand(&a, "ls 'a b'"), ["ls", "a b"]);
-        assert!(expand(&a, "").is_empty());
+        assert_eq!(expand(&a, ""), Vec::<String>::new());
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn empty_body_drops_the_word() {
         let a = table(&[("nothing", "")]);
-        assert!(expand(&a, "nothing").is_empty());
+        assert_eq!(expand(&a, "nothing"), Vec::<String>::new());
         assert_eq!(expand(&a, "nothing ls"), ["ls"]);
     }
 
