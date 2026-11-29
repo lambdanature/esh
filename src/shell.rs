@@ -15,6 +15,7 @@ use tracing::info;
 
 use crate::alias::{self, Aliases};
 use crate::parse::CommandLine;
+use crate::path_style::PathStyle;
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
 
 /// Errors returned by shell operations.
@@ -68,6 +69,16 @@ pub trait Shell {
 
     /// The shell's name, used as the prefix of error messages.
     fn name(&self) -> &str;
+
+    /// How VFS paths are shown to and read from the user.
+    ///
+    /// Commands that print or take VFS paths should use this with
+    /// [`PathStyle::display`] and [`PathStyle::parse`]. Users of a shell
+    /// with a VFS pick it with `--path-style` or `<NAME>_PATH_STYLE`. The
+    /// default is [`PathStyle::native`].
+    fn path_style(&self) -> PathStyle {
+        PathStyle::native()
+    }
 
     /// Like [`run`](Self::run), for `main()`: on error, prints
     /// `<name>: <error>` to stderr and returns exit code 1.
@@ -151,6 +162,8 @@ struct BasicShell {
     shell_group: CommandGroup,
     vfs_lookup: Option<VfsLookup>,
     vfs: Mutex<Option<Box<dyn Vfs>>>,
+    /// Set from `--path-style` on each run; true for [`PathStyle::Windows`].
+    windows_paths: AtomicBool,
     init_tracing: bool,
     /// Set by the `exit` command; ends the interactive prompt.
     exit_requested: AtomicBool,
@@ -316,6 +329,13 @@ fn handle_basic_shared_command(sh: &BasicShell, matches: &ArgMatches) -> Handler
     }
 }
 
+#[derive(Parser, Debug)]
+struct VfsCliArgs {
+    /// How paths are shown (env and help are set in `build_cmd`)
+    #[arg(long, global = true, value_enum)]
+    path_style: Option<PathStyle>,
+}
+
 #[derive(Subcommand)]
 enum VfsSharedCommands {
     /// Print the current directory
@@ -332,7 +352,7 @@ fn handle_vfs_shared_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerRe
             (*vfs_guard).as_ref().map_or_else(
                 || Err(ShellError::Internal("no current cwd".into())),
                 |fs| {
-                    println!("{}", fs.cwd().display());
+                    println!("{}", sh.path_style().display(fs.cwd()));
                     HANDLER_SUCCESS
                 },
             )
@@ -384,8 +404,9 @@ impl BasicShell {
 
             if has_vfs {
                 add_sh!(weak => {
-                    CMDS VfsSharedCommands         [ shared_group ],
-                    HNDS handle_vfs_shared_command [ shared_group ],
+                    CMDS VfsSharedCommands         [ shared_group            ],
+                    HNDS handle_vfs_shared_command [ shared_group            ],
+                    ARGS VfsCliArgs                [              cli_group ],
                 });
             }
 
@@ -398,6 +419,7 @@ impl BasicShell {
                 shell_group,
                 vfs_lookup,
                 vfs: Mutex::new(None),
+                windows_paths: AtomicBool::new(PathStyle::native() == PathStyle::Windows),
                 init_tracing,
                 exit_requested: AtomicBool::new(false),
                 aliases: Mutex::new(config_aliases.clone()),
@@ -418,6 +440,18 @@ impl BasicShell {
         // <NAME>_LINE_EDITOR; hidden when stdin is the only choice.
         let env_name = format!("{}_LINE_EDITOR", crate::make_env_ident(&self.name));
         let single = InputMethod::AVAILABLE.len() < 2;
+        let cmd = if self.vfs_lookup.is_some() {
+            // `--path-style`: also read from <NAME>_PATH_STYLE.
+            let env_name = format!("{}_PATH_STYLE", crate::make_env_ident(&self.name));
+            cmd.mut_arg("path_style", |arg| {
+                arg.env(env_name)
+                    .value_name("STYLE")
+                    .default_value(PathStyle::native().name())
+                    .help("How paths are shown: / (posix) or \\ (windows) between folders")
+            })
+        } else {
+            cmd
+        };
         cmd.mut_subcommand("shell", |sub| {
             sub.mut_arg("line_editor", |arg| {
                 arg.env(env_name)
@@ -592,6 +626,14 @@ impl Shell for BasicShell {
         &self.name
     }
 
+    fn path_style(&self) -> PathStyle {
+        if self.windows_paths.load(Ordering::SeqCst) {
+            PathStyle::Windows
+        } else {
+            PathStyle::Posix
+        }
+    }
+
     fn run(&self) -> Result<ExitCode, ShellError> {
         // The calling shell has already handled quotes and escapes, so the
         // arguments are used as they are. `args_os` doesn't panic on
@@ -661,6 +703,14 @@ impl Shell for BasicShell {
         }
 
         if let Some(vfs_lookup) = &self.vfs_lookup {
+            let style = matches
+                .try_get_one::<PathStyle>("path_style")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or_else(PathStyle::native);
+            self.windows_paths
+                .store(style == PathStyle::Windows, Ordering::SeqCst);
             let vfs = (vfs_lookup)(&matches)?;
             *self
                 .vfs
@@ -1522,6 +1572,54 @@ mod tests {
             }
             other => panic!("expected Internal error, got: {other:?}"),
         }
+    }
+
+    fn vfs_shell(name: &str) -> Arc<dyn Shell> {
+        struct RootFs(PathBuf);
+        impl Vfs for RootFs {
+            fn cwd(&self) -> &Path {
+                &self.0
+            }
+        }
+        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(RootFs(PathBuf::from("/a/b")))));
+        config(name).vfs_lookup(lookup).build()
+    }
+
+    #[test]
+    fn path_style_defaults_to_native() {
+        let sh = vfs_shell("style-default");
+        assert_eq!(sh.path_style(), PathStyle::native());
+        let sh = config("style-novfs").build();
+        assert_eq!(sh.path_style(), PathStyle::native());
+    }
+
+    #[test]
+    fn path_style_flag_sets_the_style() {
+        let sh = vfs_shell("style-flag");
+        for style in [PathStyle::Posix, PathStyle::Windows] {
+            let result = sh.run_args(&[
+                os("style-flag"),
+                os("--path-style"),
+                os(style.name()),
+                os("pwd"),
+            ]);
+            assert!(result.is_ok(), "{style:?}: {result:?}");
+            assert_eq!(sh.path_style(), style);
+        }
+    }
+
+    #[test]
+    fn path_style_flag_needs_a_vfs() {
+        let sh = config("style-novfs-flag").build();
+        let code = sh
+            .run_args(&[
+                os("style-novfs-flag"),
+                os("--path-style"),
+                os("posix"),
+                os("version"),
+            ])
+            .expect("usage errors are an exit code");
+        assert_eq!(code, ExitCode::from(2));
     }
 
     #[test]
