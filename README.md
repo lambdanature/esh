@@ -204,6 +204,10 @@ community and the maintainers of the following crates:
   in command-line argument parsing.
 * **[tracing](https://github.com/tokio-rs/tracing)** – For structured, scoped,
   and async-aware diagnostics.
+* **[rustyline](https://github.com/kkawakam/rustyline)** – For readline-style
+  line editing and history at the interactive prompt.
+* **[reedline](https://github.com/nushell/reedline)** – For the modern line
+  editor from the nushell project, as an alternative prompt.
 
 I'm grateful to the authors and contributors of these libraries for their
 dedication to the Rust ecosystem.
