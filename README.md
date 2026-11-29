@@ -26,7 +26,7 @@ crate -- it defines a `Vfs` trait that consumers implement.
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
   `.run()`'d. Built-in commands: `version` and (when a VFS is configured)
-  `pwd` everywhere, `shell` on the command line, `exit` at the prompt.
+  `pwd` everywhere, `shell` on the command line, `exit` (or `quit`) at the prompt.
 - **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
   into words honoring single quotes, double quotes, backslash escapes, `#`
   comments, and line continuations. `shell_parse_arg()` processes escape

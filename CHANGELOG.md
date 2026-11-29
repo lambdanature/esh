@@ -13,6 +13,7 @@
 
 - **Minimum supported Rust version is now 1.95.0** (needed by the optional `reedline` line editor).
 - Built-in commands now have help texts.
+- `quit` works as another name for `exit` at the prompt (#30).
 
 ### Dependencies
 

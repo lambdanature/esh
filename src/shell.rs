@@ -217,6 +217,7 @@ struct BasicCliArgs {
 #[derive(Subcommand)]
 enum BasicShellCommands {
     /// Leave the interactive shell
+    #[command(visible_alias = "quit")]
     Exit,
 }
 
@@ -811,6 +812,23 @@ mod tests {
         // A second session starts fresh, not already exited.
         repl(&sh, "greet\n", false).expect("repl failed");
         assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_quit_stops_reading() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "quit\ngreet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prompt_help_lists_quit() {
+        let sh = build_basic_shell(config("helpcheck"));
+        let help = sh.build_shell_cmd().render_help().to_string();
+        assert!(help.contains("quit"), "{help}");
     }
 
     #[test]
