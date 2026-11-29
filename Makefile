@@ -36,9 +36,12 @@ check-precommit:
 	   exit 1) && \
 	echo "pre-commit: ✅ Up to date: $(HOOK) (.git-pre-commit-template)"
 
+# Run the hook with bash rather than as "$(HOOK)" alone: GNU Make on Windows
+# breaks the quotes of a command that is just one quoted word when it hands it
+# to sh -c. The hook is a bash script, so this changes nothing elsewhere.
 precommit: check-precommit
 	@[ -n "$(HOOK)" ] || { $(NO_GIT); }
-	"$(HOOK)"
+	bash "$(HOOK)"
 
 verify-msrv:
 	cargo msrv verify
