@@ -177,6 +177,26 @@ fn shell_runs_piped_commands() {
 }
 
 #[test]
+fn shell_quit_ends_the_prompt() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("quit\nversion\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")).not());
+}
+
+#[test]
+fn quit_is_not_a_command_line_command() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "quit"])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn shell_eof_exits_cleanly() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
