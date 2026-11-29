@@ -1,8 +1,11 @@
 # Variables
 NAME=$(shell awk -F' *= *' '/^name/ {gsub(/"/, "", $$2); print $$2; exit}' Cargo.toml)
 VERSION=$(shell awk -F' *= *' '/^version/ {gsub(/"/, "", $$2); print $$2; exit}' Cargo.toml)
-# Ask git for the hooks folder: in a worktree .git is a file, not a folder
-HOOK=$(shell git rev-parse --git-path hooks)/pre-commit
+# Ask git for the hooks folder: in a worktree .git is a file, not a folder.
+# Empty outside a git checkout (such as an unpacked crate). Keep "=", not ":=",
+# so only the targets that use HOOK call git.
+HOOK=$(addsuffix /pre-commit,$(shell git rev-parse --git-path hooks 2>/dev/null))
+NO_GIT=echo "ERROR: not a git checkout, '$@' needs git" >&2; exit 1
 
 .PHONY: all build test check audit outdated clean help tools update init-git
 .PHONY: check-precommit test-release
@@ -25,14 +28,16 @@ test-release: ## Run tests in release mode
 	cargo nextest run --all-features --release
 
 check-precommit:
-	@diff -uN "$(HOOK)" .git-pre-commit-template || ( \
+	@if [ -z "$(HOOK)" ]; then echo "pre-commit: not a git checkout, skipping hook check"; exit 0; fi; \
+	diff -uN "$(HOOK)" .git-pre-commit-template || ( \
           echo "+-------------------------------------------------------+"; \
           echo "| ERROR: pre-commit outdated, 'make init-git' to update |"; \
           echo "+-------------------------------------------------------+"; \
-	   exit 1)
-	@echo "pre-commit: ✅ Up to date: $(HOOK) (.git-pre-commit-template)"
+	   exit 1) && \
+	echo "pre-commit: ✅ Up to date: $(HOOK) (.git-pre-commit-template)"
 
 precommit: check-precommit
+	@[ -n "$(HOOK)" ] || { $(NO_GIT); }
 	"$(HOOK)"
 
 verify-msrv:
@@ -70,6 +75,7 @@ tools: ## Update the rust environment
 	cargo install --locked cargo-msrv
 
 init-git: ## Install precommit hooks
+	@[ -n "$(HOOK)" ] || { $(NO_GIT); }
 	install -m 755 .git-pre-commit-template "$(HOOK)"
 
 help: ## Display this help screen
