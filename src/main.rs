@@ -5,24 +5,14 @@
 )]
 #![forbid(unsafe_code)]
 
+mod dir_vfs;
+
 use esh::prelude::*;
-/// Note that in this example, the `-p` flag is trusted input —
-/// do not expose it to untrusted users for security sandboxing.
-use std::path::{Path, PathBuf};
-// use std::process::ExitCode;
+// Note that in this example, the `-p` flag is trusted input —
+// do not expose it to untrusted users for security sandboxing.
+use std::path::PathBuf;
 
-// use clap::{ArgMatches, Args, Parser};
-// use esh::prelude::*;
-// use tracing::info;
-use vfs_kit::{DirFS, FsBackend};
-
-struct DirFsVfs(DirFS);
-
-impl Vfs for DirFsVfs {
-    fn cwd(&self) -> &Path {
-        self.0.cwd()
-    }
-}
+use dir_vfs::DirVfs;
 
 fn parse_vfs_root(os_str: &str) -> Result<PathBuf, String> {
     let native_path = match PathBuf::from(os_str).canonicalize() {
@@ -49,12 +39,9 @@ fn create_vfs(matches: &ArgMatches) -> Result<Box<dyn Vfs>, ShellError> {
     let root_path = matches
         .get_one::<PathBuf>("vfs_path")
         .ok_or_else(|| ShellError::Internal("missing vfs_path argument".into()))?;
-    let mut fs = DirFS::new(root_path).map_err(|e| {
-        ShellError::Internal(format!("can't open VFS at '{}': {e}", root_path.display()))
-    })?;
-    info!("Created DirFS with root {root_path:?}");
-    fs.set_auto_clean(false);
-    Ok(Box::new(DirFsVfs(fs)))
+    let vfs = DirVfs::new(root_path)?;
+    info!("Opened VFS with root {:?}", vfs.root());
+    Ok(Box::new(vfs))
 }
 
 fn main() -> Result<ExitCode, ShellError> {
