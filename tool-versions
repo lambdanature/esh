@@ -1,0 +1,7 @@
+# Cargo tool versions for `make tools` and CI, one crate@version per line.
+# Bump them on purpose, in their own commit (see DEVELOPING.md).
+cargo-nextest@0.9.151
+cargo-audit@0.22.1
+cargo-tarpaulin@0.35.1
+cargo-msrv@0.18.4
+cargo-outdated@0.17.0
