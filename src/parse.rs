@@ -92,7 +92,8 @@ pub fn shell_parse_arg(input: &str) -> Result<OsString, ShellParseError> {
 /// ```
 pub fn shell_parse_arg_bytes(input: &str) -> Result<Vec<u8>, ShellParseError> {
     let mut chars = input.chars().peekable();
-    let mut output = Vec::new();
+    // Escapes never make the output longer than the input.
+    let mut output = Vec::with_capacity(input.len());
     while let Some(c) = chars.next() {
         match c {
             '\\' => parse_backslash_escape(&mut chars, &mut output, true)?,
@@ -195,7 +196,9 @@ pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseErr
     }
 
     let mut words: Vec<Vec<u8>> = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
+    // One buffer, big enough for any word, reused for every word; each
+    // finished word is copied out at its exact size.
+    let mut current: Vec<u8> = Vec::with_capacity(input.len());
     let mut in_word = false;
     let mut chars = input.chars().peekable();
     let mut state = State::Normal;
@@ -205,7 +208,8 @@ pub fn shell_parse_line_bytes(input: &str) -> Result<Vec<Vec<u8>>, ShellParseErr
             State::Normal => match c {
                 ' ' | '\t' | '\n' | '\r' => {
                     if in_word {
-                        words.push(std::mem::take(&mut current));
+                        words.push(current.clone());
+                        current.clear();
                         in_word = false;
                     }
                 }

@@ -1,8 +1,8 @@
 # esh - Embeddable Shell
 
 _Note: This is pre-release / alpha software, use at your own
-discretion. Notably, at the time of writing, the actual REPL mode is missing, as
-well as sufficient testing, panic-safety, and library documention. See
+discretion. The interactive mode is new and basic (no aliases, variables or
+saved history yet). See
 [the issues](https://github.com/lambdanature/esh/issues) for next steps,
 [CHANGELOG.md](CHANGELOG.md) for latest news, and [DEVELOPING.md](DEVELOPING.md) for making changes._
 
@@ -25,8 +25,8 @@ crate -- it defines a `Vfs` trait that consumers implement.
 - **`shell`** -- The core framework. `ShellConfig` is a builder that registers
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
-  `.run()`'d. Built-in commands include `version`, `exit`, and (when a VFS is
-  configured) `pwd`.
+  `.run()`'d. Built-in commands: `version` and (when a VFS is configured)
+  `pwd` everywhere, `shell` on the command line, `exit` at the prompt.
 - **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
   into words honoring single quotes, double quotes, backslash escapes, `#`
   comments, and line continuations. `shell_parse_arg()` processes escape
@@ -59,6 +59,9 @@ esh -p /some/directory pwd
 
 # Print version
 esh version
+
+# Interactive mode
+esh -p /some/directory shell
 
 # Verbose logging (-v, -vv, -vvv for increasing detail)
 esh -v -p . pwd
@@ -104,11 +107,47 @@ use esh::{shell_config, Shell};
 
 let cfg = shell_config!()
     .cli_args(Arc::new(MyArgs::augment_args))
-    .cli_cmds(Arc::new(MyCommands::augment_subcommands))
-    .cli_handler(Arc::new(my_handler));
+    .shared_cmds(Arc::new(MyCommands::augment_subcommands))
+    .shared_handler(Arc::new(my_handler));
 
 let sh = cfg.build();
 sh.run();
+```
+
+Each builder method comes in three flavours, by where the command is available:
+
+| Methods | Command line (`mytool cmd`) | Prompt (`mytool shell`) |
+|---|---|---|
+| `shared_args`, `shared_cmds`, `shared_handler` | yes | yes |
+| `cli_args`, `cli_cmds`, `cli_handler` | yes | no |
+| `shell_args`, `shell_cmds`, `shell_handler` | no | yes |
+
+Most commands belong in `shared_*`. Mode-specific handlers run before shared ones.
+
+## Interactive Mode
+
+`mytool shell` starts a prompt that runs your shared and prompt-only commands,
+one per line, until `exit` or Ctrl-D. Lines are split with the shell parser
+below; an error in one command is reported and the prompt carries on.
+
+Line editing and history come from a line editor, chosen by Cargo feature:
+
+| Feature | Default | Editor |
+|---|---|---|
+| `rustyline` | on | [rustyline](https://crates.io/crates/rustyline) |
+| `reedline` | off | [reedline](https://crates.io/crates/reedline) |
+
+With no editor feature, the prompt reads plain stdin. When more than one input
+method is built in, users choose with `mytool shell --line-editor
+<stdin|rustyline|reedline>` or the `<NAME>_LINE_EDITOR` environment variable
+(e.g. `MYTOOL_LINE_EDITOR`); the flag wins.
+
+When stdin is not a terminal, the prompt always reads plain stdin without
+printing a prompt (`--line-editor` and the variable are ignored), so you can run
+a file of commands. The exit code is 1 if any line failed:
+
+```bash
+mytool shell < commands.txt
 ```
 
 ## Plugging in a VFS Backend

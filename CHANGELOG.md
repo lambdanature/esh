@@ -2,6 +2,18 @@
 
 ## 0.1.2 - unreleased
 
+### Features
+
+- **Interactive mode.** `mytool shell` opens a prompt that runs commands line by line until `exit` or Ctrl-D. Errors are reported and the prompt goes on. Piped input (`mytool shell < commands.txt`) runs without a prompt and exits with 1 if any line failed. Lines over 64 KiB are rejected.
+- **Shared command list.** New `ShellConfig::shared_args`, `shared_cmds` and `shared_handler` register commands for both the command line and the prompt. `version` and `pwd` are now shared.
+- **Line editors.** New Cargo features `rustyline` (on by default) and `reedline` (off). With both, users pick with `shell --line-editor` or `<NAME>_LINE_EDITOR`.
+- **New `ShellError::InvalidInput`** for a rejected line of prompt input.
+
+### Changes
+
+- **Minimum supported Rust version is now 1.95.0** (needed by the optional `reedline` line editor).
+- Built-in commands now have help texts.
+
 ### Dependencies
 
 - **Removed the unused `test-log` dependency.** Programs that use esh no longer download and build it.

@@ -6,7 +6,7 @@ Notes for coding agents (and humans) working on esh.
 
 A Rust library for building command-driven CLI shells, plus a reference
 binary that shows how to put one together. See [README.md](README.md).
-It is alpha software: the interactive REPL does not exist yet.
+It is alpha software: the interactive prompt (`mytool shell`) is new and basic.
 
 ## Commands
 
@@ -24,7 +24,7 @@ Read [DEVELOPING.md](DEVELOPING.md) for setup and the release checklist.
 | `make fix` | `cargo fmt` and `clippy --fix` |
 
 The minimum supported Rust version is `rust-version` in `Cargo.toml`
-(1.85.1). Don't use language or library features newer than that.
+(1.95.0). Don't use language or library features newer than that.
 
 ## Code rules
 
@@ -74,8 +74,9 @@ two on why, if that isn't obvious.
 
 | Path | What's there |
 |---|---|
-| `src/shell.rs` | `ShellConfig` builder, `Shell` trait, `Vfs` trait, `ShellError`, command dispatch |
+| `src/shell.rs` | `ShellConfig` builder (shared / CLI / prompt command lists), `Shell` trait, `Vfs` trait, `ShellError`, command dispatch |
 | `src/parse.rs` | POSIX-like line and escape parser |
+| `src/repl.rs` | Interactive prompt: input methods (stdin, rustyline, reedline) and the read–parse–dispatch loop |
 | `src/util.rs` | Tracing setup, `die!` / `pluralize!` macros, helpers |
 | `src/prelude.rs` | One-line imports for library users |
 | `src/main.rs` | Reference binary (VFS backed by `vfs-kit`) |

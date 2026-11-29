@@ -138,12 +138,109 @@ fn version_flag_shows_version() {
 // -- shell subcommand ------------------------------------------------------
 
 #[test]
-fn shell_subcommand_exits_with_error() {
+fn shell_runs_piped_commands() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("version\npwd\nexit\nversion --bogus\n")
         .assert()
-        .failure();
+        .success()
+        // pwd prints the VFS's own cwd, which starts at its root
+        .stdout(predicate::str::contains(env!("CARGO_PKG_NAME")))
+        .stdout(predicate::str::contains("\n/\n"));
+}
+
+#[test]
+fn shell_eof_exits_cleanly() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("")
+        .assert()
+        .success();
+}
+
+#[test]
+fn shell_bad_command_fails_script() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("nope\nversion\n")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("nope"));
+}
+
+#[test]
+fn shell_line_editor_stdin_flag() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "shell",
+            "--line-editor",
+            "stdin",
+        ])
+        .write_stdin("version\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn shell_line_editor_env_var() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env("ESH_LINE_EDITOR", "stdin")
+        .write_stdin("version\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn shell_line_editor_bad_env_var_fails() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env("ESH_LINE_EDITOR", "nope")
+        .write_stdin("version\n")
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn piped_input_ignores_editor_env_var() {
+    // Piped input always uses the bounded stdin reader, so a bad line is
+    // rejected and the next one still runs.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env("ESH_LINE_EDITOR", "rustyline")
+        .write_stdin(b"\xff\nversion\n".to_vec())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("not valid UTF-8"));
+}
+
+#[test]
+fn shell_line_editor_unknown_fails() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "shell",
+            "--line-editor",
+            "nope",
+        ])
+        .write_stdin("version\n")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("stdin"));
 }
 
 // -- combined flags and commands -------------------------------------------

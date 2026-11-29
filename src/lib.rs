@@ -8,6 +8,8 @@
 //!
 //! | Flag | Default | Description |
 //! |------|---------|-------------|
+//! | `rustyline` | on | Line editing and history at the interactive prompt, using [rustyline](https://docs.rs/rustyline). |
+//! | `reedline` | off | Line editing and history at the interactive prompt, using [reedline](https://docs.rs/reedline). Users choose with `shell --line-editor` when both are on. |
 //! | `tracing-log` | off | Bridges the [`log`](https://docs.rs/log) crate to [`tracing`] so libraries that use `log::*` macros are captured by the tracing subscriber. |
 
 #![warn(missing_docs)]
@@ -19,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 mod parse;
+mod repl;
 mod shell;
 mod util;
 

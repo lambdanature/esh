@@ -21,17 +21,31 @@ pub fn get_cmd_basename(fallback: impl Into<String>) -> &'static String {
     BASENAME.get_or_init(|| {
         if let Some(arg0) = std::env::args().next() {
             if let Some(basename) = std::path::Path::new(&arg0).file_name() {
-                return basename.to_string_lossy().into_owned();
+                return strip_exe_suffix(&basename.to_string_lossy()).to_owned();
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(filename) = exe.file_name() {
-                return filename.to_string_lossy().into_owned();
+                return strip_exe_suffix(&filename.to_string_lossy()).to_owned();
             }
         }
         // I officially give up
         fallback.into()
     })
+}
+
+/// Drop the platform's executable suffix (`.exe` on Windows, any case), so
+/// the shell is called `mytool` everywhere, not `mytool.exe` on Windows.
+fn strip_exe_suffix(name: &str) -> &str {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty() || name.len() <= suffix.len() {
+        return name;
+    }
+    let split = name.len() - suffix.len();
+    match (name.get(..split), name.get(split..)) {
+        (Some(stem), Some(tail)) if tail.eq_ignore_ascii_case(suffix) => stem,
+        _ => name,
+    }
 }
 
 /// Convenience wrapper around [`get_cmd_basename`] that uses
@@ -205,6 +219,24 @@ pub fn init_tracing<T: AsRef<str>>(
 #[allow(clippy::all)]
 mod tests {
     use super::*;
+
+    // -- strip_exe_suffix ----------------------------------------------------
+
+    #[test]
+    fn strip_exe_suffix_removes_platform_suffix() {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        assert_eq!(strip_exe_suffix(&format!("mytool{suffix}")), "mytool");
+        assert_eq!(strip_exe_suffix("my.tool"), "my.tool");
+        assert_eq!(strip_exe_suffix(""), "");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn strip_exe_suffix_on_windows() {
+        assert_eq!(strip_exe_suffix("esh.exe"), "esh");
+        assert_eq!(strip_exe_suffix("ESH.EXE"), "ESH");
+        assert_eq!(strip_exe_suffix(".exe"), ".exe");
+    }
 
     // -- pluralize! --------------------------------------------------------
 
