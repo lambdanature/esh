@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Extract MSRV from Cargo.toml
         id: extract_msrv
@@ -21,9 +21,7 @@ jobs:
           echo "Detected MSRV: $MSRV"
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.extract_msrv.outputs.msrv }}
+        run: rustup toolchain install "${{ steps.extract_msrv.outputs.msrv }}" --profile minimal
 
       - name: Run MSRV Check
         # We use --all-targets to ensure tests/examples also respect the MSRV.

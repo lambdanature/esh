@@ -11,13 +11,14 @@ env:
   CARGO_TERM_COLOR: always
 
 # The Rust version comes from rust-toolchain.toml and the cargo tool versions
-# from tool-versions, the same files `make tools` reads.
+# from tool-versions, the same files `make tools` reads. Actions are pinned
+# to commit IDs, with the version in a comment (see DEVELOPING.md).
 jobs:
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - run: cargo fmt --all --check
 
@@ -25,7 +26,7 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - run: cargo clippy --all-targets --all-features
 
@@ -37,13 +38,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - name: Read the cargo-nextest version
         id: tools
         shell: bash
         run: echo "nextest=$(grep '^cargo-nextest@' tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: ${{ steps.tools.outputs.nextest }}
       - run: cargo nextest run --all-features
@@ -52,12 +53,12 @@ jobs:
     name: Security audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - name: Read the cargo-audit version
         id: tools
         run: echo "audit=$(grep '^cargo-audit@' tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: ${{ steps.tools.outputs.audit }}
       # Same tool as `make audit`; fails only on vulnerabilities, and needs

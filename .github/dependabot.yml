@@ -1,0 +1,12 @@
+# Opens PRs that bump the GitHub Actions pinned in .github/workflows/
+# (commit ID and version comment). Rust and the cargo tools are bumped by
+# hand, see DEVELOPING.md.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
