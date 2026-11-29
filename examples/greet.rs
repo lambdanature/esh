@@ -36,10 +36,10 @@ fn handle(_sh: &dyn Shell, matches: &ArgMatches) -> HandlerResult {
     }
 }
 
-fn main() -> Result<ExitCode, ShellError> {
+fn main() -> ExitCode {
     shell_config!("hello")
         .shared_cmds(Arc::new(HelloCommands::augment_subcommands))
         .shared_handler(Arc::new(handle))
         .build()
-        .run()
+        .run_main()
 }

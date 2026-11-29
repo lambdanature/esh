@@ -44,11 +44,10 @@ fn create_vfs(matches: &ArgMatches) -> Result<Box<dyn Vfs>, ShellError> {
     Ok(Box::new(vfs))
 }
 
-fn main() -> Result<ExitCode, ShellError> {
-    let cfg = shell_config!()
+fn main() -> ExitCode {
+    shell_config!()
         .cli_args(Arc::new(CliArgs::augment_args))
-        .vfs_lookup(Arc::new(create_vfs));
-    let sh = cfg.build();
-
-    sh.run()
+        .vfs_lookup(Arc::new(create_vfs))
+        .build()
+        .run_main()
 }

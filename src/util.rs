@@ -55,26 +55,28 @@ pub fn get_cmd_fallback() -> &'static String {
     get_cmd_basename(env!("CARGO_PKG_NAME"))
 }
 
-/// Log a fatal error via [`tracing::error!`] and exit shell via error handling
+/// Stop with a fatal error: returns [`ShellError::Fatal`](crate::ShellError::Fatal)
+/// from a handler, which ends the shell (also the interactive prompt).
 ///
-/// Accepts the same format arguments as [`format!`].
-/// This returns [`ShellError`](crate::ShellError) from user supplied handlers.
+/// Accepts the same format arguments as [`format!`]. The message is printed
+/// once, as `<name>: <message>`, by [`Shell::run_main`](crate::Shell::run_main);
+/// `die!` itself only logs it at debug level.
 #[macro_export]
 macro_rules! die {
     ($fmt:literal, $($arg:tt)*) => {{
         let msg = format!($fmt, $($arg)*);
-        tracing::error!("Fatal error, exiting: {}", msg);
+        tracing::debug!("fatal: {}", msg);
         return Err($crate::ShellError::Fatal(msg.into()))
     }};
 
     ($msg:literal) => {{
         let msg = format!("{}", $msg);
-        tracing::error!("Fatal error, exiting: {}", msg);
+        tracing::debug!("fatal: {}", msg);
         return Err($crate::ShellError::Fatal(msg))
     }};
 
     () => {{
-        tracing::error!("Fatal error, exiting");
+        tracing::debug!("fatal: exiting");
         return Err($crate::ShellError::Fatal("Exiting".into()))
     }};
 }

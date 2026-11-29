@@ -65,6 +65,45 @@ pub trait Shell {
     /// Returns [`ShellError`] if tracing initialisation, VFS setup, or
     /// command dispatch fails.
     fn run_args(&self, args: &[OsString]) -> Result<ExitCode, ShellError>;
+
+    /// The shell's name, used as the prefix of error messages.
+    fn name(&self) -> &str {
+        crate::get_cmd_fallback()
+    }
+
+    /// Like [`run`](Self::run), for `main()`: on error, prints
+    /// `<name>: <error>` to stderr and returns exit code 1.
+    ///
+    /// ```rust,ignore
+    /// fn main() -> ExitCode {
+    ///     shell_config!().build().run_main()
+    /// }
+    /// ```
+    fn run_main(&self) -> ExitCode {
+        report(self.name(), self.run())
+    }
+
+    /// Like [`run_args`](Self::run_args), with the error handling of
+    /// [`run_main`](Self::run_main).
+    fn run_args_main(&self, args: &[OsString]) -> ExitCode {
+        report(self.name(), self.run_args(args))
+    }
+}
+
+/// The one-line message for `err`: `<name>: <error>`. A [`ShellError::Fatal`]
+/// (from [`die!`](crate::die)) shows just its message.
+fn error_message(name: &str, err: &ShellError) -> String {
+    match err {
+        ShellError::Fatal(msg) => format!("{name}: {msg}"),
+        other => format!("{name}: {other}"),
+    }
+}
+
+fn report(name: &str, result: Result<ExitCode, ShellError>) -> ExitCode {
+    result.unwrap_or_else(|e| {
+        eprintln!("{}", error_message(name, &e));
+        ExitCode::FAILURE
+    })
 }
 
 type AugmentorFn = dyn Fn(Command) -> Command + Send + Sync;
@@ -551,6 +590,10 @@ impl BasicShell {
 static INIT_LOGGING: OnceLock<Result<(), String>> = OnceLock::new();
 
 impl Shell for BasicShell {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn run(&self) -> Result<ExitCode, ShellError> {
         let mut args: Vec<OsString> = Vec::new();
         for arg in std::env::args() {
@@ -890,6 +933,48 @@ mod tests {
         let sh = config("test-version").build();
         let result = sh.run_args(&[os("test-version"), os("version")]);
         assert!(result.is_ok());
+    }
+
+    // -- run_main -----------------------------------------------------------
+
+    #[test]
+    fn run_args_main_passes_exit_code_through() {
+        let sh = config("main-ok").no_init_tracing().build();
+        assert_eq!(
+            sh.run_args_main(&[os("main-ok"), os("version")]),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn run_args_main_turns_errors_into_failure() {
+        let failing: Handler = Arc::new(|_, _| Err(ShellError::Internal("boom".into())));
+        let sh = config("main-err")
+            .no_init_tracing()
+            .shared_handler(failing)
+            .build();
+        assert_eq!(
+            sh.run_args_main(&[os("main-err"), os("version")]),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn error_message_is_clean() {
+        assert_eq!(
+            error_message("tool", &ShellError::Fatal("bye".into())),
+            "tool: bye"
+        );
+        let io = ShellError::Io(std::io::Error::other("gone"));
+        let msg = error_message("tool", &io);
+        assert!(msg.starts_with("tool: "), "{msg}");
+        assert!(!msg.contains("Io("), "{msg}");
+    }
+
+    #[test]
+    fn shell_name_is_the_configured_name() {
+        let sh = config("named").build();
+        assert_eq!(sh.name(), "named");
     }
 
     // -- Interactive prompt ------------------------------------------------

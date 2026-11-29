@@ -197,6 +197,22 @@ fn quit_is_not_a_command_line_command() {
 }
 
 #[test]
+#[cfg(unix)]
+fn broken_input_prints_a_clean_error() {
+    // Reading a directory as stdin fails with an I/O error, which ends the prompt.
+    use assert_cmd::assert::OutputAssertExt;
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let stdin = std::fs::File::open(dir.path()).unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_esh"))
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .stdin(stdin)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::starts_with("esh: "))
+        .stderr(predicate::str::contains("Io(").not());
+}
+
+#[test]
 fn shell_eof_exits_cleanly() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
