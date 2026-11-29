@@ -50,6 +50,11 @@ build; plain warnings (such as `missing_docs`) don't, but fix them anyway.
 
 The backlog is the [GitHub issues](https://github.com/lambdanature/esh/issues).
 
+**Read [#1](https://github.com/lambdanature/esh/issues/1), the vision, first.**
+It says what esh is for and what is out of scope. Check new work against
+it. #1 stays open and pinned. It is not work: never pick it up, assign it
+or close it.
+
 **Always work in a worktree and always submit changes as a pull request.
 Never commit to `main` directly**, not even for small fixes or docs.
 
