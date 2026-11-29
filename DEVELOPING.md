@@ -12,6 +12,11 @@ also passes in CI:
 - **Cargo tools** (nextest, audit, tarpaulin, msrv, outdated): the
   `tool-versions` file, one `crate@version` per line. `make tools` and CI
   both read it.
+- **GitHub Actions:** each `uses:` in `.github/workflows/` names a full
+  commit ID, with the version it belongs to in a comment
+  (`actions/checkout@<commit> # v7.0.1`). A tag can be moved to other code;
+  a commit ID can't. Dependabot (`.github/dependabot.yml`) checks them
+  weekly and opens a PR that bumps both the commit ID and the comment.
 - **MSRV:** `rust-version` in `Cargo.toml`. The MSRV checks (the
   pre-commit hook, `cargo msrv verify` and the MSRV CI job) build with that
   version, not with the pinned one.
@@ -20,7 +25,10 @@ Nothing moves on its own, so bump the versions by hand, for example once
 per Rust release (every six weeks) or when a tool has a fix you need:
 1. Change `channel` in `rust-toolchain.toml` and/or the versions in
    `tool-versions`. `cargo search cargo-nextest` shows a tool's newest
-   version.
+   version. Actions usually arrive as a Dependabot PR; to bump one by
+   hand, look up the commit of the release tag with
+   `gh api repos/OWNER/REPO/commits/TAG --jq .sha` and update both the
+   commit ID and the comment, in every workflow that uses it.
 2. Run `make tools`, then `make precommit`, and fix what a newer clippy
    now flags.
 3. Commit the bump on its own, with the fixes, in its own PR.
