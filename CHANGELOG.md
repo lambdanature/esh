@@ -2,6 +2,10 @@
 
 ## 0.1.2 - unreleased
 
+### Changes
+
+- **Minimum supported Rust version is now 1.95.0** (needed by the optional `reedline` line editor).
+
 ### Dependencies
 
 - **Removed the unused `test-log` dependency.** Programs that use esh no longer download and build it.

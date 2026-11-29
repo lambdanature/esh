@@ -24,7 +24,7 @@ Read [DEVELOPING.md](DEVELOPING.md) for setup and the release checklist.
 | `make fix` | `cargo fmt` and `clippy --fix` |
 
 The minimum supported Rust version is `rust-version` in `Cargo.toml`
-(1.85.1). Don't use language or library features newer than that.
+(1.95.0). Don't use language or library features newer than that.
 
 ## Code rules
 
