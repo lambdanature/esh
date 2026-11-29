@@ -66,13 +66,11 @@ update: ## Update dependencies to latest version
 clean: ## Clean the build directory
 	cargo clean
 
-tools: ## Update the rust environment
-	rustup update
-	cargo install --locked cargo-outdated
-	cargo install --locked cargo-audit
-	cargo install --locked cargo-nextest
-	cargo install --locked cargo-tarpaulin
-	cargo install --locked cargo-msrv
+# The Rust version comes from rust-toolchain.toml, the tool versions from
+# tool-versions. Both are read by CI too.
+tools: ## Install the pinned Rust toolchain and cargo tools
+	rustup toolchain install
+	cargo install --locked $$(grep -v '^#' tool-versions)
 
 init-git: ## Install precommit hooks
 	@[ -n "$(HOOK)" ] || { $(NO_GIT); }

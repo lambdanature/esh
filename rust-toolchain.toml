@@ -1,0 +1,7 @@
+# The Rust version for local builds and CI. Bump it on purpose, in its own
+# commit (see DEVELOPING.md). The MSRV checks override it with rust-version
+# from Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

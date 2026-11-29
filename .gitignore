@@ -15,5 +15,5 @@
 # Backup editor files
 *~
 
-# Agent worktrees
-/.claude/worktrees/
+# Claude Code: agent worktrees and local settings
+/.claude/

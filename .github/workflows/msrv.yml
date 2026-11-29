@@ -26,5 +26,11 @@ jobs:
           toolchain: ${{ steps.extract_msrv.outputs.msrv }}
 
       - name: Run MSRV Check
-        # We use --all-targets to ensure tests/examples also respect the MSRV
-        run: cargo check --all-targets --locked
+        # We use --all-targets to ensure tests/examples also respect the MSRV.
+        # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, which would
+        # otherwise pick the pinned newer Rust instead of the MSRV.
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.extract_msrv.outputs.msrv }}
+        run: |
+          rustc --version
+          cargo check --all-targets --locked
