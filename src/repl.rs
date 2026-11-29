@@ -67,20 +67,25 @@ impl<R: BufRead> LineSource for StdinSource<R> {
             out.flush()?;
         }
 
-        // Read at most one byte past the limit, so a huge line can't fill memory.
+        // Read at most the limit plus a \r\n ending, so a huge line can't fill
+        // memory. The limit covers the line's content, not its ending.
         let mut buf = Vec::new();
-        let limit = u64::try_from(MAX_LINE_LEN + 1).unwrap_or(u64::MAX);
+        let limit = u64::try_from(MAX_LINE_LEN + 2).unwrap_or(u64::MAX);
         let read = Read::take(&mut self.reader, limit).read_until(b'\n', &mut buf)?;
         if read == 0 {
             return Ok(None);
         }
-        if buf.last() == Some(&b'\n') {
+        let complete = buf.last() == Some(&b'\n');
+        if complete {
             buf.pop();
             if buf.last() == Some(&b'\r') {
                 buf.pop();
             }
-        } else if buf.len() > MAX_LINE_LEN {
-            self.discard_rest_of_line()?;
+        }
+        if buf.len() > MAX_LINE_LEN {
+            if !complete {
+                self.discard_rest_of_line()?;
+            }
             return Err(ShellError::InvalidInput(format!(
                 "line longer than {MAX_LINE_LEN} bytes"
             )));
@@ -657,6 +662,40 @@ mod tests {
         input.push('\n');
         let got = read_all(input.as_bytes());
         assert_eq!(got, vec![Ok("x".repeat(MAX_LINE_LEN))]);
+    }
+
+    #[test]
+    fn stdin_crlf_line_at_limit_is_accepted() {
+        let mut input = "x".repeat(MAX_LINE_LEN);
+        input.push_str("\r\n");
+        let got = read_all(input.as_bytes());
+        assert!(
+            matches!(got.as_slice(), [Ok(s)] if *s == "x".repeat(MAX_LINE_LEN)),
+            "{:?}",
+            got.iter()
+                .map(|r| r.as_ref().map(String::len))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stdin_line_just_over_limit_is_rejected() {
+        for ending in ["\n", "\r\n"] {
+            let mut input = "x".repeat(MAX_LINE_LEN + 1);
+            input.push_str(ending);
+            input.push_str("ok\n");
+            let got = read_all(input.as_bytes());
+            assert!(
+                matches!(got.as_slice(), [Err(_), Ok(s)] if s == "ok"),
+                "{ending:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdin_keeps_lone_carriage_return() {
+        let got = read_all(b"a\rb\nc\r\r\n");
+        assert_eq!(got, vec![Ok("a\rb".into()), Ok("c\r".into())]);
     }
 
     #[test]
