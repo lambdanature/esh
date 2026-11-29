@@ -152,13 +152,19 @@ fn shell_runs_piped_commands() {
 
 #[test]
 fn shell_eof_exits_cleanly() {
-    esh().arg("shell").write_stdin("").assert().success();
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("")
+        .assert()
+        .success();
 }
 
 #[test]
 fn shell_bad_command_fails_script() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
-        .arg("shell")
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
         .write_stdin("nope\nversion\n")
         .assert()
         .code(1)
