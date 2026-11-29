@@ -21,6 +21,7 @@
 - **Backslashes outside quotes now work as in POSIX shells**: `\X` is just `X`, so `\version` is `version` and `a\tb` is `atb`. Escape sequences such as `\t`, `\x41` and `\u{1f980}` now only work inside double quotes (`"a\tb"`) and in `shell_parse_arg`. **Breaking** if you relied on unquoted escapes (#4).
 - **Command-line arguments are no longer escape-processed.** `Shell::run` passed every argument through `shell_parse_arg`, so `'a\tb'` reached handlers with a tab in it. Arguments are now used exactly as the calling shell passes them (#4).
 - **`get_cmd_basename` and `get_cmd_fallback` return `String`** instead of `&'static String`, and no longer cache their result, so each call honours its own fallback. **Breaking** for code that relied on the `'static` reference; `Shell::name()` no longer has a default implementation for the same reason (#10).
+- **README states platform support**, including what differs on Windows. All tests now also run on Windows, except one that needs `/tmp` (#9).
 - **No panic on arguments that aren't valid UTF-8.** `Shell::run` and `get_cmd_basename` now read them with `std::env::args_os`; clap reports such an argument as a usage error (#12).
 
 ### Dependencies

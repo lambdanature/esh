@@ -22,8 +22,10 @@ fn version_outputs_package_info() {
 
 // -- pwd -------------------------------------------------------------------
 
+// `/tmp` only exists on Unix. `pwd_with_tempdir` covers the same on every
+// platform.
 #[test]
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
 fn pwd_with_tmp() {
     esh()
         .args(["-p", "/tmp", "pwd"])
@@ -54,16 +56,17 @@ fn pwd_leaves_the_folder_untouched() {
 }
 
 #[test]
-#[cfg(unix)]
 fn pwd_works_on_a_read_only_folder() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("failed to create tempdir");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let original = std::fs::metadata(dir.path()).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(dir.path(), read_only).unwrap();
     let result = esh()
         .args(["-p", dir.path().to_str().unwrap(), "pwd"])
         .assert();
     // restore so the tempdir can be removed
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(dir.path(), original).unwrap();
     result.success().stdout(predicate::str::contains("/"));
 }
 
@@ -197,12 +200,18 @@ fn quit_is_not_a_command_line_command() {
 }
 
 #[test]
-#[cfg(unix)]
 fn broken_input_prints_a_clean_error() {
-    // Reading a directory as stdin fails with an I/O error, which ends the prompt.
+    // Reading stdin fails with an I/O error, which ends the prompt. On Unix,
+    // stdin is a directory (EISDIR). Windows can't open a directory as a
+    // file, so there stdin is a file opened only for writing. (That doesn't
+    // work on Unix: Rust reads EBADF on stdin as end of input.)
     use assert_cmd::assert::OutputAssertExt;
     let dir = tempfile::tempdir().expect("failed to create tempdir");
-    let stdin = std::fs::File::open(dir.path()).unwrap();
+    let stdin = if cfg!(windows) {
+        std::fs::File::create(dir.path().join("write-only")).unwrap()
+    } else {
+        std::fs::File::open(dir.path()).unwrap()
+    };
     std::process::Command::new(env!("CARGO_BIN_EXE_esh"))
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
         .stdin(stdin)
@@ -372,14 +381,20 @@ fn shell_quoted_command_skips_alias() {
 // -- command-line arguments --------------------------------------------------
 
 #[test]
-#[cfg(unix)]
 fn args_are_used_as_given() {
     // The calling shell already handled escapes; esh must not apply them a
-    // second time, so a folder named `a\tb` (backslash, t) is found as is.
+    // second time, so a path containing `a\tb` (backslash, t) is found as is.
     // Read as a tab, the folder wouldn't exist and `-p` would fail.
+    // Windows doesn't allow `\` in a file name, but it is the separator
+    // there, so folder `tb` inside folder `a` gives the same text.
     let dir = tempfile::tempdir().expect("failed to create tempdir");
-    let sub = dir.path().join(r"a\tb");
-    std::fs::create_dir(&sub).unwrap();
+    let sub = if cfg!(windows) {
+        dir.path().join("a").join("tb")
+    } else {
+        dir.path().join(r"a\tb")
+    };
+    assert!(sub.to_str().unwrap().contains(r"a\tb"));
+    std::fs::create_dir_all(&sub).unwrap();
     esh()
         .args(["-p", sub.to_str().unwrap(), "pwd"])
         .assert()
@@ -393,6 +408,21 @@ fn non_utf8_argument_is_an_error_not_a_panic() {
     use std::os::unix::ffi::OsStrExt;
     esh()
         .arg(OsStr::from_bytes(b"\xFFbogus"))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("panicked").not());
+}
+
+#[test]
+#[cfg(windows)]
+fn non_unicode_argument_is_an_error_not_a_panic() {
+    // Windows arguments are UTF-16; a lone surrogate is not valid Unicode.
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let mut arg: Vec<u16> = vec![0xD800];
+    arg.extend("bogus".encode_utf16());
+    esh()
+        .arg(OsString::from_wide(&arg))
         .assert()
         .code(2)
         .stderr(predicate::str::contains("panicked").not());
