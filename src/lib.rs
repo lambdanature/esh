@@ -22,6 +22,7 @@
 
 mod alias;
 mod parse;
+mod path_style;
 mod repl;
 mod shell;
 mod util;
@@ -32,6 +33,7 @@ pub use parse::{
     shell_parse_arg, shell_parse_arg_bytes, shell_parse_line, shell_parse_line_bytes,
     ShellParseError,
 };
+pub use path_style::PathStyle;
 pub use shell::{
     Augmentor, Handler, HandlerResult, Shell, ShellConfig, ShellError, Vfs, VfsLookup,
     HANDLER_SUCCESS,

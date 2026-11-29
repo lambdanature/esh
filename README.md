@@ -43,7 +43,8 @@ crate -- it defines a `Vfs` trait that consumers implement.
 
 - `Shell` -- Run a shell from `env::args()` or a supplied arg iterator.
 - `Vfs` -- Backend-agnostic virtual filesystem interface (`fn cwd(&self) ->
-  &Path`). Implement this for any FS backend you like.
+  &Path`). Implement this for any FS backend you like. Paths are shown in
+  the user's [path style](#path-style).
 
 ### Binary
 
@@ -71,6 +72,10 @@ esh -v -p . pwd
 
 # Quiet mode (errors only)
 esh -q -p . pwd
+
+# Show paths with / or \ between folders (default: \ on Windows, / elsewhere)
+esh -p . --path-style windows pwd
+ESH_PATH_STYLE=posix esh -p . pwd
 ```
 
 ## Shell Parser
@@ -217,8 +222,33 @@ esh is tested on Linux, macOS and Windows in CI. On Windows:
 - Command-line arguments and words parsed at the prompt must be valid
   Unicode. Escapes that produce other bytes, such as `"\xFF"`, are an
   `InvalidUtf8` error there; on Unix they pass through as raw bytes.
-- VFS paths use `/` as the separator; a Windows mode with `\` is planned
-  ([#8](https://github.com/lambdanature/esh/issues/8)).
+- VFS paths are shown with `\` as the separator by default (see
+  [Path style](#path-style)).
+- At the prompt a backslash outside quotes is still an escape, so type
+  Windows paths in single quotes (`'\a\b'`), double the backslashes
+  (`\\a\\b`) or use `/`, which the Windows path style also accepts.
+  Quoting rules that match PowerShell are planned
+  ([#46](https://github.com/lambdanature/esh/issues/46)).
+
+### Path style
+
+A shell with a VFS shows its paths in one of two styles:
+
+| Style | Separator | Example | Default on |
+|---|---|---|---|
+| `posix` | `/` | `/a/b` | Linux, macOS and other Unix-like systems |
+| `windows` | `\` | `\a\b` | Windows |
+
+Users pick the style with `--path-style posix|windows` or the
+`<NAME>_PATH_STYLE` environment variable (`ESH_PATH_STYLE` for the
+reference binary); the flag wins over the variable. The prompt keeps the
+style it was started with.
+
+The style only changes what users see and type. Inside, a VFS keeps its
+paths with `/`. Commands that print or take VFS paths should go through
+`Shell::path_style()`: `PathStyle::display` shows a path in the chosen
+style, and `PathStyle::parse` reads one, accepting both `\` and `/` in the
+Windows style.
 
 ## Building
 

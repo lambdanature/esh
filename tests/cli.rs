@@ -22,6 +22,9 @@ fn version_outputs_package_info() {
 
 // -- pwd -------------------------------------------------------------------
 
+/// The VFS root as `pwd` prints it by default on this platform.
+const NATIVE_ROOT: &str = if cfg!(windows) { "\\" } else { "/" };
+
 // `/tmp` only exists on Unix. `pwd_with_tempdir` covers the same on every
 // platform.
 #[test]
@@ -39,9 +42,10 @@ fn pwd_with_tempdir() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "pwd"])
+        .env_remove("ESH_PATH_STYLE")
         .assert()
         .success()
-        .stdout(predicate::str::contains("/"));
+        .stdout(format!("{NATIVE_ROOT}\n"));
 }
 
 #[test]
@@ -64,10 +68,11 @@ fn pwd_works_on_a_read_only_folder() {
     std::fs::set_permissions(dir.path(), read_only).unwrap();
     let result = esh()
         .args(["-p", dir.path().to_str().unwrap(), "pwd"])
+        .env_remove("ESH_PATH_STYLE")
         .assert();
     // restore so the tempdir can be removed
     std::fs::set_permissions(dir.path(), original).unwrap();
-    result.success().stdout(predicate::str::contains("/"));
+    result.success().stdout(format!("{NATIVE_ROOT}\n"));
 }
 
 // -- error cases -----------------------------------------------------------
@@ -164,6 +169,108 @@ fn version_flag_shows_version() {
         .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
 }
 
+// -- path style ------------------------------------------------------------
+
+#[test]
+fn path_style_flag_picks_the_separator() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (style, root) in [("posix", "/\n"), ("windows", "\\\n")] {
+        esh()
+            .args([
+                "-p",
+                dir.path().to_str().unwrap(),
+                "--path-style",
+                style,
+                "pwd",
+            ])
+            .env_remove("ESH_PATH_STYLE")
+            .assert()
+            .success()
+            .stdout(root);
+    }
+}
+
+#[test]
+fn path_style_flag_works_after_the_command() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "pwd",
+            "--path-style",
+            "windows",
+        ])
+        .assert()
+        .success()
+        .stdout("\\\n");
+}
+
+#[test]
+fn path_style_env_var_picks_the_separator() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (style, root) in [("posix", "/\n"), ("windows", "\\\n")] {
+        esh()
+            .args(["-p", dir.path().to_str().unwrap(), "pwd"])
+            .env("ESH_PATH_STYLE", style)
+            .assert()
+            .success()
+            .stdout(root);
+    }
+}
+
+#[test]
+fn path_style_flag_beats_env_var() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "--path-style",
+            "posix",
+            "pwd",
+        ])
+        .env("ESH_PATH_STYLE", "windows")
+        .assert()
+        .success()
+        .stdout("/\n");
+}
+
+#[test]
+fn path_style_unknown_is_a_usage_error() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "--path-style",
+            "dos",
+            "pwd",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("possible values: posix, windows"));
+}
+
+#[test]
+fn path_style_carries_into_the_prompt() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (style, root) in [("posix", "/\n"), ("windows", "\\\n")] {
+        esh()
+            .args([
+                "-p",
+                dir.path().to_str().unwrap(),
+                "--path-style",
+                style,
+                "shell",
+            ])
+            .write_stdin("pwd\n")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(root));
+    }
+}
+
 // -- shell subcommand ------------------------------------------------------
 
 #[test]
@@ -171,12 +278,13 @@ fn shell_runs_piped_commands() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env_remove("ESH_PATH_STYLE")
         .write_stdin("version\npwd\nexit\nversion --bogus\n")
         .assert()
         .success()
         // pwd prints the VFS's own cwd, which starts at its root
         .stdout(predicate::str::contains(env!("CARGO_PKG_NAME")))
-        .stdout(predicate::str::contains("\n/\n"));
+        .stdout(predicate::str::contains(format!("\n{NATIVE_ROOT}\n")));
 }
 
 #[test]
