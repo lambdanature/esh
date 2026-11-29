@@ -337,3 +337,16 @@ fn shell_alias_not_found() {
         .stderr(predicate::str::contains("alias: nope: not found"))
         .stderr(predicate::str::contains("unalias: nope: not found"));
 }
+
+#[test]
+fn shell_quoted_command_skips_alias() {
+    // With every quoted form running plain `version`, the bogus flag in the
+    // alias never runs and the script succeeds.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias version='version --bogus'\n'version'\n\"version\"\nver\"sion\"\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")).count(3));
+}
