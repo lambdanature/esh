@@ -76,6 +76,7 @@ two on why, if that isn't obvious.
 |---|---|
 | `src/shell.rs` | `ShellConfig` builder (shared / CLI / prompt command lists), `Shell` trait, `Vfs` trait, `ShellError`, command dispatch |
 | `src/parse.rs` | POSIX-like line and escape parser |
+| `src/alias.rs` | Alias table and first-word expansion |
 | `src/repl.rs` | Interactive prompt: input methods (stdin, rustyline, reedline) and the read–parse–dispatch loop |
 | `src/util.rs` | Tracing setup, `die!` / `pluralize!` macros, helpers |
 | `src/prelude.rs` | One-line imports for library users |

@@ -1,0 +1,228 @@
+//! Command aliases: short names that stand for a longer command line.
+//!
+//! An alias body is kept as the text the user typed and split into words
+//! with [`shell_parse_line`] each time it is used, so quoting inside the body
+//! works as it would on a typed line.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+
+use crate::parse::shell_parse_line;
+use crate::shell::ShellError;
+
+/// A table of aliases, sorted by name.
+#[derive(Debug, Clone, Default)]
+pub struct Aliases(BTreeMap<String, String>);
+
+impl Aliases {
+    /// Define (or redefine) `name` as `body`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for the user if the name isn't a valid alias name
+    /// or the body can't be split into words.
+    pub fn set(&mut self, name: &str, body: &str) -> Result<(), String> {
+        check_name(name)?;
+        shell_parse_line(body).map_err(|e| format!("{name}: {e}"))?;
+        self.0.insert(name.to_string(), body.to_string());
+        Ok(())
+    }
+
+    /// The body of alias `name`, if there is one.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    /// Remove alias `name`; returns whether it existed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.0.remove(name).is_some()
+    }
+
+    /// Remove all aliases.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// All aliases as `(name, body)`, sorted by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(n, b)| (n.as_str(), b.as_str()))
+    }
+
+    /// Replace the first word of `words` while it is an alias.
+    ///
+    /// The result of an expansion is checked again, so one alias can refer
+    /// to another, but an alias is never expanded inside its own expansion:
+    /// `ls='ls -F'` works and `a='b'`, `b='a'` can't loop. Only the first
+    /// word is looked at. The result can be empty (an alias with an empty
+    /// body and no further words).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShellError::InvalidInput`] if an alias body can't be split
+    /// into words.
+    pub fn expand(&self, words: &[OsString]) -> Result<Vec<OsString>, ShellError> {
+        let mut words = words.to_vec();
+        let mut used = BTreeSet::new();
+        while let Some((name, body)) = words
+            .first()
+            .and_then(|w| w.to_str())
+            .and_then(|w| self.0.get_key_value(w))
+        {
+            if !used.insert(name.as_str()) {
+                break;
+            }
+            let mut expanded = shell_parse_line(body)
+                .map_err(|e| ShellError::InvalidInput(format!("alias {name}: {e}")))?;
+            expanded.extend(words.into_iter().skip(1));
+            words = expanded;
+        }
+        Ok(words)
+    }
+}
+
+/// Check that `name` can be used as an alias name.
+///
+/// It must be non-empty, must not start with `-` (it would look like an
+/// option) or `#` (a comment), and must not contain `=`, quotes,
+/// backslashes, whitespace or control characters.
+///
+/// # Errors
+///
+/// Returns a message for the user if it can't.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let bad = name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('#')
+        || name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | '\'' | '"' | '\\'));
+    if bad {
+        Err(format!("'{name}': invalid alias name"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `name='body'`, quoted so that typing `alias` and this text defines the
+/// same alias again.
+pub fn definition(name: &str, body: &str) -> String {
+    format!("{name}='{}'", body.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn table(defs: &[(&str, &str)]) -> Aliases {
+        let mut a = Aliases::default();
+        for (name, body) in defs {
+            a.set(name, body).unwrap();
+        }
+        a
+    }
+
+    fn expand(a: &Aliases, line: &str) -> Vec<String> {
+        let words = shell_parse_line(line).unwrap();
+        a.expand(&words)
+            .unwrap()
+            .into_iter()
+            .map(|w| w.into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn expands_first_word() {
+        let a = table(&[("ll", "ls -l")]);
+        assert_eq!(expand(&a, "ll foo"), ["ls", "-l", "foo"]);
+    }
+
+    #[test]
+    fn only_first_word_is_expanded() {
+        let a = table(&[("ll", "ls -l")]);
+        assert_eq!(expand(&a, "echo ll"), ["echo", "ll"]);
+    }
+
+    #[test]
+    fn no_alias_leaves_words_alone() {
+        let a = table(&[("ll", "ls -l")]);
+        assert_eq!(expand(&a, "ls 'a b'"), ["ls", "a b"]);
+        assert!(expand(&a, "").is_empty());
+    }
+
+    #[test]
+    fn quoting_inside_body() {
+        let a = table(&[("hi", r#"say "hello there" 'it''s'"#)]);
+        assert_eq!(expand(&a, "hi now"), ["say", "hello there", "its", "now"]);
+    }
+
+    #[test]
+    fn self_reference_expands_once() {
+        let a = table(&[("ls", "ls -F")]);
+        assert_eq!(expand(&a, "ls x"), ["ls", "-F", "x"]);
+    }
+
+    #[test]
+    fn aliases_chain() {
+        let a = table(&[("a", "b 1"), ("b", "c 2")]);
+        assert_eq!(expand(&a, "a 0"), ["c", "2", "1", "0"]);
+    }
+
+    #[test]
+    fn mutual_reference_stops() {
+        let a = table(&[("a", "b x"), ("b", "a y")]);
+        assert_eq!(expand(&a, "a"), ["a", "y", "x"]);
+    }
+
+    #[test]
+    fn empty_body_drops_the_word() {
+        let a = table(&[("nothing", "")]);
+        assert!(expand(&a, "nothing").is_empty());
+        assert_eq!(expand(&a, "nothing ls"), ["ls"]);
+    }
+
+    #[test]
+    fn set_rejects_bad_names() {
+        let mut a = Aliases::default();
+        for name in ["", "-x", "#x", "a=b", "a b", "a'b", "a\"b", "a\\b", "a\tb"] {
+            assert!(a.set(name, "ls").is_err(), "{name:?} should be rejected");
+        }
+        assert!(a.set("ll", "ls").is_ok());
+        assert!(a.set("ll.2_x", "ls").is_ok());
+    }
+
+    #[test]
+    fn set_rejects_unparsable_body() {
+        let mut a = Aliases::default();
+        let err = a.set("bad", "echo 'oops").unwrap_err();
+        assert!(err.starts_with("bad: "), "{err}");
+        assert_eq!(a.get("bad"), None);
+    }
+
+    #[test]
+    fn set_replaces_and_remove_and_clear() {
+        let mut a = table(&[("x", "one"), ("y", "two")]);
+        a.set("x", "three").unwrap();
+        assert_eq!(a.get("x"), Some("three"));
+        assert!(a.remove("x"));
+        assert!(!a.remove("x"));
+        a.clear();
+        assert_eq!(a.iter().count(), 0);
+    }
+
+    #[test]
+    fn iter_is_sorted() {
+        let a = table(&[("b", "2"), ("a", "1")]);
+        assert_eq!(a.iter().collect::<Vec<_>>(), [("a", "1"), ("b", "2")]);
+    }
+
+    #[test]
+    fn definition_round_trips() {
+        for body in ["ls -l", "echo it's", "say \"hi\"", "", r"a\nb"] {
+            let def = definition("x", body);
+            let words = shell_parse_line(&def).unwrap();
+            assert_eq!(words, [OsString::from(format!("x={body}"))], "{def}");
+        }
+        assert_eq!(definition("ll", "ls -l"), "ll='ls -l'");
+    }
+}
