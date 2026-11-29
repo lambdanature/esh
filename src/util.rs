@@ -8,30 +8,34 @@ use tracing_subscriber::{
     registry::Registry,
 };
 
-use std::sync::OnceLock;
+use std::path::Path;
 
 use crate::ShellError;
 
-/// Return the basename of the running binary, cached for the process lifetime.
+/// Return the basename of the running binary.
 ///
 /// Tries `argv[0]` first, then [`std::env::current_exe`], and falls back to
-/// the provided string if neither yields a usable name.
-pub fn get_cmd_basename(fallback: impl Into<String>) -> &'static String {
-    static BASENAME: OnceLock<String> = OnceLock::new();
-    BASENAME.get_or_init(|| {
-        if let Some(arg0) = std::env::args_os().next() {
-            if let Some(basename) = std::path::Path::new(&arg0).file_name() {
-                return strip_exe_suffix(&basename.to_string_lossy()).to_owned();
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(filename) = exe.file_name() {
-                return strip_exe_suffix(&filename.to_string_lossy()).to_owned();
-            }
-        }
-        // I officially give up
-        fallback.into()
-    })
+/// the provided string if neither yields a usable name. Nothing is cached:
+/// each call looks again and honours its own `fallback`.
+pub fn get_cmd_basename(fallback: impl Into<String>) -> String {
+    basename_from(
+        std::env::args_os().next().as_deref().map(Path::new),
+        std::env::current_exe().ok().as_deref(),
+        fallback,
+    )
+}
+
+/// The logic behind [`get_cmd_basename`], with `argv[0]` and the executable
+/// path passed in so tests can supply them.
+fn basename_from(arg0: Option<&Path>, exe: Option<&Path>, fallback: impl Into<String>) -> String {
+    [arg0, exe]
+        .into_iter()
+        .flatten()
+        .find_map(Path::file_name)
+        .map_or_else(
+            || fallback.into(),
+            |name| strip_exe_suffix(&name.to_string_lossy()).to_owned(),
+        )
 }
 
 /// Drop the platform's executable suffix (`.exe` on Windows, any case), so
@@ -51,7 +55,7 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// Convenience wrapper around [`get_cmd_basename`] that uses
 /// `CARGO_PKG_NAME` as the fallback.
 #[must_use]
-pub fn get_cmd_fallback() -> &'static String {
+pub fn get_cmd_fallback() -> String {
     get_cmd_basename(env!("CARGO_PKG_NAME"))
 }
 
@@ -302,10 +306,32 @@ mod tests {
     }
 
     #[test]
-    fn get_cmd_basename_is_cached() {
-        let a = get_cmd_basename("fb1");
-        let b = get_cmd_basename("fb2");
-        assert!(std::ptr::eq(a, b), "should return the same &'static ref");
+    fn basename_from_prefers_argv0() {
+        let name = basename_from(
+            Some(Path::new("/usr/bin/mytool")),
+            Some(Path::new("/x/other")),
+            "fb",
+        );
+        assert_eq!(name, "mytool");
+    }
+
+    #[test]
+    fn basename_from_uses_exe_without_argv0() {
+        assert_eq!(
+            basename_from(None, Some(Path::new("/x/other")), "fb"),
+            "other"
+        );
+        // argv[0] without a file name (e.g. "/" or "..") also falls through.
+        assert_eq!(
+            basename_from(Some(Path::new("/")), Some(Path::new("/x/other")), "fb"),
+            "other"
+        );
+    }
+
+    #[test]
+    fn basename_from_honours_each_fallback() {
+        assert_eq!(basename_from(None, None, "fb1"), "fb1");
+        assert_eq!(basename_from(None, None, "fb2"), "fb2");
     }
 
     #[test]
@@ -316,9 +342,7 @@ mod tests {
 
     #[test]
     fn get_cmd_fallback_same_as_basename() {
-        let a = get_cmd_basename("anything");
-        let b = get_cmd_fallback();
-        assert!(std::ptr::eq(a, b));
+        assert_eq!(get_cmd_basename("anything"), get_cmd_fallback());
     }
 
     // -- make_env_ident ----------------------------------------------------

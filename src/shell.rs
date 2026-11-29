@@ -67,9 +67,7 @@ pub trait Shell {
     fn run_args(&self, args: &[OsString]) -> Result<ExitCode, ShellError>;
 
     /// The shell's name, used as the prefix of error messages.
-    fn name(&self) -> &str {
-        crate::get_cmd_fallback()
-    }
+    fn name(&self) -> &str;
 
     /// Like [`run`](Self::run), for `main()`: on error, prints
     /// `<name>: <error>` to stderr and returns exit code 1.
