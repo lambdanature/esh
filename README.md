@@ -1,7 +1,7 @@
 # esh - Embeddable Shell
 
 _Note: This is pre-release / alpha software, use at your own
-discretion. The interactive mode is new and basic (no aliases, variables or
+discretion. The interactive mode is new and basic (no variables or
 saved history yet). See
 [the issues](https://github.com/lambdanature/esh/issues) for next steps,
 [CHANGELOG.md](CHANGELOG.md) for latest news, and [DEVELOPING.md](DEVELOPING.md) for making changes._
@@ -26,7 +26,8 @@ crate -- it defines a `Vfs` trait that consumers implement.
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
   `.run()`'d. Built-in commands: `version` and (when a VFS is configured)
-  `pwd` everywhere, `shell` on the command line, `exit` (or `quit`) at the prompt.
+  `pwd` everywhere, `shell` on the command line, `exit` (or `quit`), `alias` and
+  `unalias` at the prompt.
 - **`parse`** -- A POSIX-like shell parser. `shell_parse_line()` splits a string
   into words honoring single quotes, double quotes, backslash escapes, `#`
   comments, and line continuations. `shell_parse_arg()` processes escape
@@ -149,6 +150,24 @@ a file of commands. The exit code is 1 if any line failed:
 ```bash
 mytool shell < commands.txt
 ```
+
+### Aliases
+
+At the prompt, `alias ll='ls -l'` makes `ll foo` run `ls -l foo`. `alias` lists
+all aliases, `alias ll` shows one, and `unalias ll` (or `unalias -a`) removes
+them. Only the first word of a line is expanded. An alias may use other aliases
+and may reuse the name of the command it wraps (`alias ls='ls -F'`): an alias is
+never expanded inside its own expansion, so aliases can't loop.
+
+Programs can ship aliases of their own:
+
+```rust
+let cfg = shell_config!().alias("ll", "ls -l");
+```
+
+These are there at the start of every prompt session, and also work on the
+command line when they come right after the program name (`mytool ll foo`).
+Aliases defined at the prompt last until the prompt ends.
 
 ## Plugging in a VFS Backend
 

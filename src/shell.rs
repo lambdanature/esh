@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tracing::{info, warn};
 
+use crate::alias::{self, Aliases};
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
 
 /// Errors returned by shell operations.
@@ -115,6 +116,12 @@ struct BasicShell {
     init_tracing: bool,
     /// Set by the `exit` command; ends the interactive prompt.
     exit_requested: AtomicBool,
+    /// Aliases from [`ShellConfig::alias`]; each prompt session starts with these.
+    config_aliases: Aliases,
+    /// The first invalid alias in the config, reported when the shell runs.
+    alias_error: Option<String>,
+    /// The aliases of the running prompt session (`alias`, `unalias`).
+    aliases: Mutex<Aliases>,
 }
 
 /// DSL for registering subcommands, arguments, and handlers
@@ -219,6 +226,28 @@ enum BasicShellCommands {
     /// Leave the interactive shell
     #[command(visible_alias = "quit")]
     Exit,
+    /// Define aliases (NAME=VALUE), show one (NAME) or list them all
+    Alias(AliasArgs),
+    /// Remove aliases
+    Unalias(UnaliasArgs),
+}
+
+#[derive(Args)]
+struct AliasArgs {
+    /// Aliases to define (NAME=VALUE) or show (NAME)
+    #[arg(value_name = "NAME[=VALUE]")]
+    defs: Vec<String>,
+}
+
+#[derive(Args)]
+struct UnaliasArgs {
+    /// Remove all aliases
+    #[arg(short, long, conflicts_with = "names")]
+    all: bool,
+
+    /// Aliases to remove
+    #[arg(value_name = "NAME", required_unless_present = "all")]
+    names: Vec<String>,
 }
 
 fn handle_basic_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
@@ -227,6 +256,8 @@ fn handle_basic_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerR
             sh.exit_requested.store(true, Ordering::SeqCst);
             HANDLER_SUCCESS
         }
+        Ok(BasicShellCommands::Alias(args)) => sh.alias_command(&args.defs),
+        Ok(BasicShellCommands::Unalias(args)) => sh.unalias_command(args.all, &args.names),
         Err(_) => Err(ShellError::CommandNotFound),
     }
 }
@@ -283,8 +314,17 @@ impl BasicShell {
             mut shell_group,
             vfs_lookup,
             init_tracing,
+            aliases: alias_defs,
         } = cfg;
         let has_vfs = vfs_lookup.is_some();
+
+        let mut config_aliases = Aliases::default();
+        let mut alias_error = None;
+        for (name, body) in &alias_defs {
+            if let Err(e) = config_aliases.set(name, body) {
+                alias_error.get_or_insert_with(|| format!("invalid alias in ShellConfig: {e}"));
+            }
+        }
 
         // Build the Arc with new_cyclic so handler closures can capture a
         // Weak reference to the shell being constructed. The Weak is
@@ -322,6 +362,9 @@ impl BasicShell {
                 vfs: Mutex::new(None),
                 init_tracing,
                 exit_requested: AtomicBool::new(false),
+                aliases: Mutex::new(config_aliases.clone()),
+                config_aliases,
+                alias_error,
             }
         })
     }
@@ -380,11 +423,16 @@ impl BasicShell {
     /// line failed, so scripts piped into the prompt notice errors.
     fn run_repl(&self, src: &mut dyn LineSource, interactive: bool) -> HandlerResult {
         self.exit_requested.store(false, Ordering::SeqCst);
+        self.lock_aliases()?.clone_from(&self.config_aliases);
         // Built once and reused for every line.
         let mut cmd = self.build_shell_cmd();
         let prompt = format!("{}> ", self.name);
 
         let all_ok = crate::repl::run_loop(src, &prompt, &self.name, |words| {
+            let words = self.lock_aliases()?.expand(words)?;
+            if words.is_empty() {
+                return Ok(LoopStep::Continue);
+            }
             let matches = match cmd.try_get_matches_from_mut(words) {
                 Ok(m) => m,
                 Err(e) => {
@@ -417,6 +465,68 @@ impl BasicShell {
         } else {
             Ok(ExitCode::from(1))
         }
+    }
+
+    fn lock_aliases(&self) -> Result<std::sync::MutexGuard<'_, Aliases>, ShellError> {
+        self.aliases
+            .lock()
+            .map_err(|e| ShellError::Internal(format!("alias mutex poisoned: {e}")))
+    }
+
+    /// The `alias` command: define `NAME=VALUE`, show `NAME`, or list all.
+    fn alias_command(&self, defs: &[String]) -> HandlerResult {
+        let mut aliases = self.lock_aliases()?;
+        if defs.is_empty() {
+            for (name, body) in aliases.iter() {
+                println!("alias {}", alias::definition(name, body));
+            }
+            return HANDLER_SUCCESS;
+        }
+        let mut all_ok = true;
+        for def in defs {
+            let result = match def.split_once('=') {
+                Some((name, body)) => aliases.set(name, body),
+                None => aliases.get(def).map_or_else(
+                    || Err(format!("{def}: not found")),
+                    |body| {
+                        println!("alias {}", alias::definition(def, body));
+                        Ok(())
+                    },
+                ),
+            };
+            if let Err(e) = result {
+                eprintln!("{}: alias: {e}", self.name);
+                all_ok = false;
+            }
+        }
+        drop(aliases);
+        Ok(if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        })
+    }
+
+    /// The `unalias` command: remove the named aliases, or all of them.
+    fn unalias_command(&self, all: bool, names: &[String]) -> HandlerResult {
+        let mut aliases = self.lock_aliases()?;
+        if all {
+            aliases.clear();
+            return HANDLER_SUCCESS;
+        }
+        let mut all_ok = true;
+        for name in names {
+            if !aliases.remove(name) {
+                eprintln!("{}: unalias: {name}: not found", self.name);
+                all_ok = false;
+            }
+        }
+        drop(aliases);
+        Ok(if all_ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        })
     }
 
     /// Run the handlers of `groups` in order until one claims the command.
@@ -453,6 +563,21 @@ impl Shell for BasicShell {
     }
 
     fn run_args(&self, args: &[OsString]) -> Result<ExitCode, ShellError> {
+        if let Some(e) = &self.alias_error {
+            return Err(ShellError::Internal(e.clone()));
+        }
+        // On the command line an alias is only recognised right after the
+        // program name; anything else would need clap to find the command.
+        let args = match args.split_first() {
+            Some((program, rest)) => {
+                let mut expanded = vec![program.clone()];
+                expanded.extend(self.config_aliases.expand(rest)?);
+                expanded
+            }
+            None => Vec::new(),
+        };
+        let args = args.as_slice();
+
         // First, evaluate the actual command line using external argv.
         // Then we determine if we need to go into interactive mode or
         // directly execute a command from argv.
@@ -519,6 +644,7 @@ pub struct ShellConfig {
     shell_group: CommandGroup,
     vfs_lookup: Option<VfsLookup>,
     init_tracing: bool,
+    aliases: Vec<(String, String)>,
 }
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
@@ -555,6 +681,7 @@ impl ShellConfig {
             shell_group: CommandGroup::default(),
             vfs_lookup: None,
             init_tracing: true,
+            aliases: Vec::new(),
         }
     }
 
@@ -621,6 +748,25 @@ impl ShellConfig {
     /// Register a [`Handler`] for interactive-shell-only commands.
     pub fn shell_handler(mut self, handler: Handler) -> Self {
         self.shell_group.hnds.push(handler);
+        self
+    }
+
+    /// Define an alias: `name` stands for the command line `body`.
+    ///
+    /// `.alias("ll", "ls -l")` makes `ll foo` run `ls -l foo`. The body is
+    /// split into words like a typed line, so it may use quotes. Aliases
+    /// work at the prompt, where users can also list, change and remove
+    /// them with `alias` and `unalias`, and on the command line, where only
+    /// the first argument after the program name is expanded. An alias may
+    /// refer to other aliases, and may have the name of a command it
+    /// replaces (`.alias("ls", "ls -F")`).
+    ///
+    /// A name must not be empty, start with `-` or `#`, or contain `=`,
+    /// quotes, backslashes or whitespace. An invalid alias makes
+    /// [`Shell::run`] and [`Shell::run_args`] return
+    /// [`ShellError::Internal`].
+    pub fn alias(mut self, name: impl Into<String>, body: impl Into<String>) -> Self {
+        self.aliases.push((name.into(), body.into()));
         self
     }
 
@@ -899,6 +1045,126 @@ mod tests {
         let sh = config("test-pwd").vfs_lookup(lookup).build();
         let result = sh.run_args(&[os("test-pwd"), os("pwd")]);
         assert!(result.is_ok());
+    }
+
+    // -- Aliases -----------------------------------------------------------
+
+    #[test]
+    fn repl_alias_defines_and_runs() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let script = "alias hi=greet 'pp=ping'\nhi\npp\nalias hi pp\nalias\n";
+        let code = repl(&sh, script, false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+        assert_eq!(P.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_unalias_removes() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code = repl(&sh, "alias hi=greet\nunalias hi\nhi\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(G.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn repl_alias_errors_fail_the_line() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        for line in [
+            "alias nope\n",
+            "alias 'a b=greet'\n",
+            "unalias nope\n",
+            "unalias\n",
+        ] {
+            let code = repl(&sh, line, false).expect("repl failed");
+            assert_eq!(code, ExitCode::from(1), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn repl_alias_can_shadow_and_loop_safely() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        // `version` now runs greet; `a` and `b` refer to each other.
+        let script = "alias version=greet a=b b=a\nversion\na\n";
+        let code = repl(&sh, script, false).expect("repl failed");
+        // `a` expands to `a` again, which is no command: that line fails.
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn repl_empty_alias_does_nothing() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        static P: AtomicUsize = AtomicUsize::new(0);
+        let sh = counting_shell(&G, &P);
+        let code =
+            repl(&sh, "alias nothing=''\nnothing\nnothing greet\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    fn aliased_shell(greets: &'static AtomicUsize, cfg: ShellConfig) -> Arc<BasicShell> {
+        let greet: Handler = Arc::new(move |_, m| match SharedTestCmds::from_arg_matches(m) {
+            Ok(SharedTestCmds::Greet) => {
+                greets.fetch_add(1, Ordering::SeqCst);
+                HANDLER_SUCCESS
+            }
+            Err(_) => Err(ShellError::CommandNotFound),
+        });
+        build_basic_shell(
+            cfg.no_init_tracing()
+                .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+                .shared_handler(greet),
+        )
+    }
+
+    #[test]
+    fn config_alias_works_at_prompt_and_resets() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        let sh = aliased_shell(&G, config("cfgalias").alias("hi", "greet"));
+        let code = repl(&sh, "hi\nunalias -a\nhi\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+        // A new session starts again with the configured aliases.
+        let code = repl(&sh, "hi\n", false).expect("repl failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn config_alias_works_on_command_line() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        let sh = aliased_shell(&G, config("clialias").alias("hi", "greet"));
+        let code = sh
+            .run_args(&[os("clialias"), os("hi")])
+            .expect("run failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+        // Only the word right after the program name is expanded.
+        let code = sh
+            .run_args(&[os("clialias"), os("-q"), os("hi")])
+            .expect("run failed");
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(G.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn invalid_config_alias_is_an_error() {
+        static G: AtomicUsize = AtomicUsize::new(0);
+        for (name, body) in [("a b", "greet"), ("ok", "greet 'oops")] {
+            let sh = aliased_shell(&G, config("badalias").alias(name, body));
+            let res = sh.run_args(&[os("badalias"), os("greet")]);
+            assert!(matches!(res, Err(ShellError::Internal(_))), "{res:?}");
+        }
+        assert_eq!(G.load(Ordering::SeqCst), 0);
     }
 
     // -- Custom augmentors and handlers ------------------------------------

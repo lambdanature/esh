@@ -20,6 +20,7 @@
 )]
 #![forbid(unsafe_code)]
 
+mod alias;
 mod parse;
 mod repl;
 mod shell;

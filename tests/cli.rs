@@ -308,3 +308,32 @@ fn flags_after_subcommand() {
         .assert()
         .success();
 }
+
+// -- aliases ---------------------------------------------------------------
+
+#[test]
+fn shell_alias_lifecycle() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias v=version \"q=version -q\"\nv\nalias\nunalias v\nv\n")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stdout(predicate::str::contains(
+            "alias q='version -q'\nalias v='version'\n",
+        ))
+        .stderr(predicate::str::contains("unrecognized subcommand 'v'"));
+}
+
+#[test]
+fn shell_alias_not_found() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias nope\nunalias nope\n")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("alias: nope: not found"))
+        .stderr(predicate::str::contains("unalias: nope: not found"));
+}
