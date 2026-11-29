@@ -47,8 +47,8 @@ crate -- it defines a `Vfs` trait that consumers implement.
 The reference binary demonstrates how to wire up the library:
 
 1. Defines a `-p`/`--path` CLI argument that validates and canonicalizes a directory path.
-2. Implements `Vfs` for `vfs-kit`'s `DirFS` via a thin `DirFsVfs` newtype adapter.
-3. Registers a VFS lookup function that creates the `DirFS` from the parsed path.
+2. Implements `Vfs` over a host folder with plain `std::fs` (`DirVfs` in `src/dir_vfs.rs`). Opening it only reads; nothing is written into the folder.
+3. Registers a VFS lookup function that creates the `DirVfs` from the parsed path.
 4. Builds and runs the shell.
 
 ## Usage
@@ -204,8 +204,6 @@ community and the maintainers of the following crates:
   in command-line argument parsing.
 * **[tracing](https://github.com/tokio-rs/tracing)** – For structured, scoped,
   and async-aware diagnostics.
-* **[vfs-kit](https://github.com/vfs-kit/vfs-kit)** – For the elegant virtual
-  file system abstractions so I don't have to.
 
 I'm grateful to the authors and contributors of these libraries for their
 dedication to the Rust ecosystem.

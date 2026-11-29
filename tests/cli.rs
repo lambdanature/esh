@@ -11,8 +11,9 @@ fn esh() -> Command {
 
 #[test]
 fn version_outputs_package_info() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
-        .args(["version"])
+        .args(["-p", dir.path().to_str().unwrap(), "version"])
         .assert()
         .success()
         .stdout(predicate::str::contains("esh"))
@@ -39,6 +40,31 @@ fn pwd_with_tempdir() {
         .assert()
         .success()
         .stdout(predicate::str::contains("/"));
+}
+
+#[test]
+fn pwd_leaves_the_folder_untouched() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "pwd"])
+        .assert()
+        .success();
+    let entries = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(entries, 0, "esh wrote into the folder it opened");
+}
+
+#[test]
+#[cfg(unix)]
+fn pwd_works_on_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = esh()
+        .args(["-p", dir.path().to_str().unwrap(), "pwd"])
+        .assert();
+    // restore so the tempdir can be removed
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.success().stdout(predicate::str::contains("/"));
 }
 
 // -- error cases -----------------------------------------------------------

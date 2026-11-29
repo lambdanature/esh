@@ -79,7 +79,8 @@ two on why, if that isn't obvious.
 | `src/repl.rs` | Interactive prompt: input methods (stdin, rustyline, reedline) and the read–parse–dispatch loop |
 | `src/util.rs` | Tracing setup, `die!` / `pluralize!` macros, helpers |
 | `src/prelude.rs` | One-line imports for library users |
-| `src/main.rs` | Reference binary (VFS backed by `vfs-kit`) |
+| `src/main.rs` | Reference binary |
+| `src/dir_vfs.rs` | The reference binary's `Vfs` over a host folder (`std::fs` only); not part of the library |
 | `examples/greet.rs` | Small example of a custom command |
 | `tests/cli.rs` | Integration tests of the binary |
 | `.github/workflows/` | CI: fmt, clippy, tests on Linux/macOS/Windows, audit, MSRV |

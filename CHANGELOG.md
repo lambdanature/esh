@@ -17,6 +17,7 @@
 ### Dependencies
 
 - **Removed the unused `test-log` dependency.** Programs that use esh no longer download and build it.
+- **Removed `vfs-kit`.** Only the reference binary used it, yet every program using the library built it. The binary now has its own small `std::fs` VFS, which also fixes `Access denied` when two copies start in the same folder, works on read-only folders and no longer writes a check file into the folder it opens (#26).
 
 ## 0.1.1 - 2026-02-18
 
