@@ -36,8 +36,12 @@ per Rust release (every six weeks) or when a tool has a fix you need:
 ### Setting up a Windows Build Host
 - Install newest PowerShell: `winget install --id Microsoft.PowerShell --source winget`
 - Install GNU Make (Windows: `winget install ezwinports.make`)
-- Install Clang (Windows: `winget install LLVM.LLVM`,
-  don't forget to add "C:\Program Files\LLVM\bin" to the path)
+- Install Clang (Windows: `winget install LLVM.LLVM`). The installer doesn't
+  add it to `PATH`, so add "C:\Program Files\LLVM\bin" yourself. Without it
+  `make tools` fails to build `cargo-msrv` (its `ring` dependency needs Clang)
+- Install the MSRV toolchain for your machine, for example
+  `rustup toolchain install 1.95.0-aarch64-pc-windows-msvc` on ARM Windows or
+  `1.95.0-x86_64-pc-windows-msvc` on Intel/AMD. The MSRV check needs it
 
 ## Release Checklist
 - [ ] `cargo upgrade --verbose` and manually upgrade any semver incompatible dependencies
