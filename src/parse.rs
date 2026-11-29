@@ -945,7 +945,10 @@ mod tests {
         assert_eq!(result.len(), 10_000);
     }
 
-    // ---- OsString conversion path (non-UTF-8 on Unix) ----------------------
+    // ---- OsString conversion path (non-UTF-8 bytes) -------------------------
+    //
+    // Unix keeps raw bytes in an OsString as they are. Windows can only hold
+    // valid Unicode text there, so the same input is an InvalidUtf8 error.
 
     #[cfg(unix)]
     #[test]
@@ -973,12 +976,34 @@ mod tests {
         assert_eq!(words[1].as_os_str().as_bytes(), &[0xFE]);
     }
 
-    #[cfg(unix)]
+    #[cfg(windows)]
+    #[test]
+    fn shell_parse_arg_high_byte_is_invalid_on_windows() {
+        assert_eq!(shell_parse_arg(r"\xFF"), Err(ShellParseError::InvalidUtf8));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_parse_arg_mixed_utf8_and_raw_bytes_is_invalid_on_windows() {
+        assert_eq!(
+            shell_parse_arg(r"hello\x80world"),
+            Err(ShellParseError::InvalidUtf8)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_parse_line_high_byte_word_is_invalid_on_windows() {
+        assert_eq!(
+            shell_parse_line(r#""\xFF" "\xFE""#),
+            Err(ShellParseError::InvalidUtf8)
+        );
+    }
+
     #[test]
     fn shell_parse_arg_nul_byte() {
-        use std::os::unix::ffi::OsStrExt;
-        let os = shell_parse_arg(r"\x00").unwrap();
-        assert_eq!(os.as_os_str().as_bytes(), &[0x00]);
+        // NUL is valid UTF-8, so this works on every platform.
+        assert_eq!(shell_parse_arg(r"\x00").unwrap(), OsString::from("\0"));
     }
 
     // ---- parse_command_line ------------------------------------------------

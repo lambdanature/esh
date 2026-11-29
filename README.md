@@ -210,6 +210,16 @@ let cfg = shell_config!()
 When a VFS is configured, the shell automatically enables the vfs-aware command,
 e.g. `pwd`.
 
+## Platforms
+
+esh is tested on Linux, macOS and Windows in CI. On Windows:
+
+- Command-line arguments and words parsed at the prompt must be valid
+  Unicode. Escapes that produce other bytes, such as `"\xFF"`, are an
+  `InvalidUtf8` error there; on Unix they pass through as raw bytes.
+- VFS paths use `/` as the separator; a Windows mode with `\` is planned
+  ([#8](https://github.com/lambdanature/esh/issues/8)).
+
 ## Building
 
 ```bash
