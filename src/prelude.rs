@@ -5,14 +5,14 @@
 //! ```
 //!
 //! This gives you everything needed to configure, build, and run a shell:
-//! [`ShellConfig`], [`ShellError`], [`Shell`], [`Vfs`], [`PathStyle`], the [`shell_config!`]
+//! [`ShellConfig`], [`ShellError`], [`Shell`], [`Vfs`], [`PathStyle`], [`Quoting`], the [`shell_config!`]
 //! macro, and [`Arc`] for wrapping augmentors/handlers, For convenicence, we also re-export a few `clap` entitites that the public interface of this crate depends on.
 
 pub use std::process::ExitCode;
 pub use std::sync::Arc;
 
 pub use crate::{
-    die, shell_config, Augmentor, Handler, HandlerResult, PathStyle, Shell, ShellConfig,
+    die, shell_config, Augmentor, Handler, HandlerResult, PathStyle, Quoting, Shell, ShellConfig,
     ShellError, Vfs, VfsLookup, HANDLER_SUCCESS,
 };
 pub use clap::{ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};

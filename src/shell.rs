@@ -15,6 +15,7 @@ use tracing::info;
 
 use crate::alias::{self, Aliases};
 use crate::parse::CommandLine;
+use crate::parse::Quoting;
 use crate::path_style::PathStyle;
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
 
@@ -78,6 +79,13 @@ pub trait Shell {
     /// default is [`PathStyle::native`].
     fn path_style(&self) -> PathStyle {
         PathStyle::native()
+    }
+
+    /// The quoting rules for lines typed at the prompt and for alias
+    /// bodies, set with [`ShellConfig::quoting`]. The default is
+    /// [`Quoting::native`].
+    fn quoting(&self) -> Quoting {
+        Quoting::native()
     }
 
     /// Like [`run`](Self::run), for `main()`: on error, prints
@@ -165,6 +173,8 @@ struct BasicShell {
     /// Set from `--path-style` on each run; true for [`PathStyle::Windows`].
     windows_paths: AtomicBool,
     init_tracing: bool,
+    /// How prompt lines and alias bodies are split into words.
+    quoting: Quoting,
     /// Set by the `exit` command; ends the interactive prompt.
     exit_requested: AtomicBool,
     /// Aliases from [`ShellConfig::alias`]; each prompt session starts with these.
@@ -373,10 +383,11 @@ impl BasicShell {
             vfs_lookup,
             init_tracing,
             aliases: alias_defs,
+            quoting,
         } = cfg;
         let has_vfs = vfs_lookup.is_some();
 
-        let mut config_aliases = Aliases::default();
+        let mut config_aliases = Aliases::new(quoting);
         let mut alias_error = None;
         for (name, body) in &alias_defs {
             if let Err(e) = config_aliases.set(name, body) {
@@ -421,6 +432,7 @@ impl BasicShell {
                 vfs: Mutex::new(None),
                 windows_paths: AtomicBool::new(PathStyle::native() == PathStyle::Windows),
                 init_tracing,
+                quoting,
                 exit_requested: AtomicBool::new(false),
                 aliases: Mutex::new(config_aliases.clone()),
                 config_aliases,
@@ -500,7 +512,7 @@ impl BasicShell {
         let mut cmd = self.build_shell_cmd();
         let prompt = format!("{}> ", self.name);
 
-        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, |line| {
+        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, self.quoting, |line| {
             let words = self.lock_aliases()?.expand(line)?;
             if words.is_empty() {
                 return Ok(LoopStep::Continue);
@@ -550,7 +562,7 @@ impl BasicShell {
         let mut aliases = self.lock_aliases()?;
         if defs.is_empty() {
             for (name, body) in aliases.iter() {
-                println!("alias {}", alias::definition(name, body));
+                println!("alias {}", alias::definition(name, body, self.quoting));
             }
             return HANDLER_SUCCESS;
         }
@@ -561,7 +573,7 @@ impl BasicShell {
                 None => aliases.get(def).map_or_else(
                     || Err(format!("{def}: not found")),
                     |body| {
-                        println!("alias {}", alias::definition(def, body));
+                        println!("alias {}", alias::definition(def, body, self.quoting));
                         Ok(())
                     },
                 ),
@@ -632,6 +644,10 @@ impl Shell for BasicShell {
         } else {
             PathStyle::Posix
         }
+    }
+
+    fn quoting(&self) -> Quoting {
+        self.quoting
     }
 
     fn run(&self) -> Result<ExitCode, ShellError> {
@@ -737,6 +753,7 @@ pub struct ShellConfig {
     vfs_lookup: Option<VfsLookup>,
     init_tracing: bool,
     aliases: Vec<(String, String)>,
+    quoting: Quoting,
 }
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
@@ -774,6 +791,7 @@ impl ShellConfig {
             vfs_lookup: None,
             init_tracing: true,
             aliases: Vec::new(),
+            quoting: Quoting::native(),
         }
     }
 
@@ -854,11 +872,21 @@ impl ShellConfig {
     /// replaces (`.alias("ls", "ls -F")`).
     ///
     /// A name must not be empty, start with `-` or `#`, or contain `=`,
-    /// quotes, backslashes or whitespace. An invalid alias makes
+    /// quotes, backslashes, backticks or whitespace. An invalid alias makes
     /// [`Shell::run`] and [`Shell::run_args`] return
     /// [`ShellError::Internal`].
     pub fn alias(mut self, name: impl Into<String>, body: impl Into<String>) -> Self {
         self.aliases.push((name.into(), body.into()));
+        self
+    }
+
+    /// Choose the quoting rules for lines typed at the prompt and for alias
+    /// bodies: [`Quoting::Posix`] (like bash and zsh) or
+    /// [`Quoting::PowerShell`]. The default, [`Quoting::native`], is
+    /// PowerShell on Windows and POSIX elsewhere. Command-line arguments
+    /// are not affected; the calling shell has already handled them.
+    pub const fn quoting(mut self, quoting: Quoting) -> Self {
+        self.quoting = quoting;
         self
     }
 
@@ -1251,11 +1279,55 @@ mod tests {
         static P: AtomicUsize = AtomicUsize::new(0);
         let sh = counting_shell(&G, &P);
         // `greet` now runs ping, unless any part of it is quoted.
-        let script = "alias greet=ping\n'greet'\n\\greet\ngr'eet'\ngreet\n";
-        let code = repl(&sh, script, false).expect("repl failed");
+        // The escape character is \ with POSIX rules and ` with PowerShell's.
+        let esc = match sh.quoting() {
+            Quoting::Posix => '\\',
+            Quoting::PowerShell => '`',
+        };
+        let script = format!("alias greet=ping\n'greet'\n{esc}greet\ngr'eet'\ngreet\n");
+        let code = repl(&sh, &script, false).expect("repl failed");
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(G.load(Ordering::SeqCst), 3);
         assert_eq!(P.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn quoting_defaults_to_native() {
+        let sh = build_basic_shell(config("q").no_init_tracing());
+        assert_eq!(sh.quoting(), Quoting::native());
+    }
+
+    #[test]
+    fn quoting_config_applies_to_prompt_and_aliases() {
+        for quoting in [Quoting::Posix, Quoting::PowerShell] {
+            let sh = build_basic_shell(
+                config("q")
+                    .no_init_tracing()
+                    .quoting(quoting)
+                    .alias("it", "version 'it''s'"),
+            );
+            assert_eq!(sh.quoting(), quoting);
+            let code = repl(&sh, "alias p=C:\\Users\n", false).expect("repl failed");
+            assert_eq!(code, ExitCode::SUCCESS);
+            let (body, words) = {
+                let aliases = sh.lock_aliases().expect("lock");
+                // The config alias body is split with the same rules.
+                let line = crate::parse::CommandLine {
+                    words: vec![os("it")],
+                    first_word_quoted: false,
+                };
+                (
+                    aliases.get("p").map(str::to_string),
+                    aliases.expand(&line).expect("expand"),
+                )
+            };
+            let (want_body, want_word) = match quoting {
+                Quoting::Posix => ("C:Users", "its"),
+                Quoting::PowerShell => (r"C:\Users", "it's"),
+            };
+            assert_eq!(body.as_deref(), Some(want_body), "{quoting:?}");
+            assert_eq!(words, [os("version"), os(want_word)], "{quoting:?}");
+        }
     }
 
     fn aliased_shell(greets: &'static AtomicUsize, cfg: ShellConfig) -> Arc<BasicShell> {

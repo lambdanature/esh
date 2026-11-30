@@ -1,20 +1,32 @@
 //! Command aliases: short names that stand for a longer command line.
 //!
 //! An alias body is kept as the text the user typed and split into words
-//! with [`shell_parse_line`] each time it is used, so quoting inside the body
-//! works as it would on a typed line.
+//! with the shell's [`Quoting`] rules each time it is used, so quoting inside
+//! the body works as it would on a typed line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
-use crate::parse::{parse_command_line, shell_parse_line, CommandLine};
+use crate::parse::{parse_command_line, CommandLine, Quoting};
 use crate::shell::ShellError;
 
 /// A table of aliases, sorted by name.
-#[derive(Debug, Clone, Default)]
-pub struct Aliases(BTreeMap<String, String>);
+#[derive(Debug, Clone)]
+pub struct Aliases {
+    defs: BTreeMap<String, String>,
+    /// The rules alias bodies are split with.
+    quoting: Quoting,
+}
 
 impl Aliases {
+    /// An empty table whose bodies are split with `quoting`.
+    pub const fn new(quoting: Quoting) -> Self {
+        Self {
+            defs: BTreeMap::new(),
+            quoting,
+        }
+    }
+
     /// Define (or redefine) `name` as `body`.
     ///
     /// # Errors
@@ -23,29 +35,31 @@ impl Aliases {
     /// or the body can't be split into words.
     pub fn set(&mut self, name: &str, body: &str) -> Result<(), String> {
         check_name(name)?;
-        shell_parse_line(body).map_err(|e| format!("{name}: {e}"))?;
-        self.0.insert(name.to_string(), body.to_string());
+        self.quoting
+            .split(body)
+            .map_err(|e| format!("{name}: {e}"))?;
+        self.defs.insert(name.to_string(), body.to_string());
         Ok(())
     }
 
     /// The body of alias `name`, if there is one.
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
+        self.defs.get(name).map(String::as_str)
     }
 
     /// Remove alias `name`; returns whether it existed.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.0.remove(name).is_some()
+        self.defs.remove(name).is_some()
     }
 
     /// Remove all aliases.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.defs.clear();
     }
 
     /// All aliases as `(name, body)`, sorted by name.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(n, b)| (n.as_str(), b.as_str()))
+        self.defs.iter().map(|(n, b)| (n.as_str(), b.as_str()))
     }
 
     /// Replace the first word of `line` while it is an alias.
@@ -71,12 +85,12 @@ impl Aliases {
             .first()
             .filter(|_| !quoted)
             .and_then(|w| w.to_str())
-            .and_then(|w| self.0.get_key_value(w))
+            .and_then(|w| self.defs.get_key_value(w))
         {
             if !used.insert(name.as_str()) {
                 break;
             }
-            let body = parse_command_line(body)
+            let body = parse_command_line(body, self.quoting)
                 .map_err(|e| ShellError::InvalidInput(format!("alias {name}: {e}")))?;
             // After an empty body, the next word was never in command position.
             quoted = body.first_word_quoted || body.words.is_empty();
@@ -92,7 +106,8 @@ impl Aliases {
 ///
 /// It must be non-empty, must not start with `-` (it would look like an
 /// option) or `#` (a comment), and must not contain `=`, quotes,
-/// backslashes, whitespace or control characters.
+/// backslashes, backticks, whitespace or control characters. Typed
+/// unquoted, such a name couldn't reach the alias table as it is.
 ///
 /// # Errors
 ///
@@ -101,9 +116,9 @@ pub fn check_name(name: &str) -> Result<(), String> {
     let bad = name.is_empty()
         || name.starts_with('-')
         || name.starts_with('#')
-        || name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | '\'' | '"' | '\\'));
+        || name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '=' | '\'' | '"' | '\\' | '`')
+        });
     if bad {
         Err(format!("'{name}': invalid alias name"))
     } else {
@@ -111,10 +126,14 @@ pub fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// `name='body'`, quoted so that typing `alias` and this text defines the
-/// same alias again.
-pub fn definition(name: &str, body: &str) -> String {
-    format!("{name}='{}'", body.replace('\'', r"'\''"))
+/// `name='body'`, quoted for `quoting` so that typing `alias` and this text
+/// defines the same alias again.
+pub fn definition(name: &str, body: &str, quoting: Quoting) -> String {
+    let body = match quoting {
+        Quoting::Posix => body.replace('\'', r"'\''"),
+        Quoting::PowerShell => body.replace('\'', "''"),
+    };
+    format!("{name}='{body}'")
 }
 
 #[cfg(test)]
@@ -123,7 +142,7 @@ mod tests {
     use super::*;
 
     fn table(defs: &[(&str, &str)]) -> Aliases {
-        let mut a = Aliases::default();
+        let mut a = Aliases::new(Quoting::Posix);
         for (name, body) in defs {
             a.set(name, body).unwrap();
         }
@@ -131,7 +150,7 @@ mod tests {
     }
 
     fn expand(a: &Aliases, line: &str) -> Vec<String> {
-        a.expand(&parse_command_line(line).unwrap())
+        a.expand(&parse_command_line(line, a.quoting).unwrap())
             .unwrap()
             .into_iter()
             .map(|w| w.into_string().unwrap())
@@ -213,8 +232,10 @@ mod tests {
 
     #[test]
     fn set_rejects_bad_names() {
-        let mut a = Aliases::default();
-        for name in ["", "-x", "#x", "a=b", "a b", "a'b", "a\"b", "a\\b", "a\tb"] {
+        let mut a = Aliases::new(Quoting::Posix);
+        for name in [
+            "", "-x", "#x", "a=b", "a b", "a'b", "a\"b", "a\\b", "a\tb", "a`b",
+        ] {
             assert!(a.set(name, "ls").is_err(), "{name:?} should be rejected");
         }
         assert!(a.set("ll", "ls").is_ok());
@@ -223,7 +244,7 @@ mod tests {
 
     #[test]
     fn set_rejects_unparsable_body() {
-        let mut a = Aliases::default();
+        let mut a = Aliases::new(Quoting::Posix);
         let err = a.set("bad", "echo 'oops").unwrap_err();
         assert!(err.starts_with("bad: "), "{err}");
         assert_eq!(a.get("bad"), None);
@@ -248,11 +269,34 @@ mod tests {
 
     #[test]
     fn definition_round_trips() {
-        for body in ["ls -l", "echo it's", "say \"hi\"", "", r"a\nb"] {
-            let def = definition("x", body);
-            let words = shell_parse_line(&def).unwrap();
-            assert_eq!(words, [OsString::from(format!("x={body}"))], "{def}");
+        for quoting in [Quoting::Posix, Quoting::PowerShell] {
+            for body in [
+                "ls -l",
+                "echo it's",
+                "say \"hi\"",
+                "",
+                r"a\nb",
+                "a`tb",
+                "''",
+            ] {
+                let def = definition("x", body, quoting);
+                let words = quoting.split(&def).unwrap();
+                assert_eq!(words, [OsString::from(format!("x={body}"))], "{def}");
+            }
+            assert_eq!(definition("ll", "ls -l", quoting), "ll='ls -l'");
         }
-        assert_eq!(definition("ll", "ls -l"), "ll='ls -l'");
+        assert_eq!(definition("x", "it's", Quoting::PowerShell), "x='it''s'");
+    }
+
+    #[test]
+    fn powershell_bodies() {
+        let mut a = Aliases::new(Quoting::PowerShell);
+        a.set("cdu", r"cd C:\Users 'it''s' a`tb").unwrap();
+        assert_eq!(
+            expand(&a, "cdu x"),
+            ["cd", r"C:\Users", "it's", "a\tb", "x"]
+        );
+        assert_eq!(expand(&a, "`cdu x"), ["cdu", "x"]);
+        assert!(a.set("bad", "echo \"oops").is_err());
     }
 }

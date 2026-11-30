@@ -475,15 +475,66 @@ fn shell_alias_not_found() {
 fn shell_quoted_command_skips_alias() {
     // With every quoted form running plain `version`, the bogus flag in the
     // alias never runs and the script succeeds.
+    // The escape character is ` on Windows (PowerShell rules), \ elsewhere.
+    // It goes before the `s`: `v would be a vertical tab in PowerShell.
+    let esc = if cfg!(windows) { '`' } else { '\\' };
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
-        .write_stdin(
-            "alias version='version --bogus'\n'version'\n\"version\"\nver\"sion\"\n\\version\n",
-        )
+        .write_stdin(format!(
+            "alias version='version --bogus'\n'version'\n\"version\"\nver\"sion\"\nver{esc}sion\n",
+        ))
         .assert()
         .success()
         .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")).count(4));
+}
+
+// -- quoting at the prompt ------------------------------------------------
+
+#[test]
+fn prompt_quoting_follows_the_platform() {
+    // The alias body is the word after `=`, so `alias p` shows how the
+    // prompt split it. PowerShell rules (Windows) keep the backslashes.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let want = if cfg!(windows) {
+        r"alias p='C:\Users\me'"
+    } else {
+        "alias p='C:Usersme'"
+    };
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias p=C:\\Users\\me\nalias p\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(want));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn prompt_posix_c_escapes_only_in_dollar_quotes() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias d=\"a\\tb\" c=$'a\\tb'\nalias\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "alias c='a\tb'\nalias d='a\\tb'\n",
+        ));
+}
+
+#[cfg(windows)]
+#[test]
+fn prompt_powershell_backtick_and_doubled_quotes() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("alias t=\"a`tb\" s='say ''hi''' d=\"say \"\"hi\"\"\"\nalias\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "alias d='say \"hi\"'\nalias s='say ''hi'''\nalias t='a\tb'\n",
+        ));
 }
 
 // -- command-line arguments --------------------------------------------------
