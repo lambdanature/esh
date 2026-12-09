@@ -406,6 +406,66 @@ fn piped_input_ignores_editor_env_var() {
 }
 
 #[test]
+fn shell_rejects_overlong_line() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let mut input = "x".repeat(64 * 1024 + 10);
+    input.push_str("\nversion\n");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin(input)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("longer than"));
+}
+
+#[test]
+fn shell_rejects_overlong_line_without_newline() {
+    // The reader must stop at the limit instead of buffering the whole input.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin("x".repeat(1024 * 1024))
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("longer than"));
+}
+
+#[test]
+fn shell_rejects_invalid_utf8() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .env_remove("ESH_LINE_EDITOR")
+        .write_stdin(b"\xff\nversion\n".to_vec())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("not valid UTF-8"));
+}
+
+#[test]
+fn shell_accepts_crlf_line_at_limit() {
+    // The limit covers the line's content, not its \r\n ending. The line is
+    // `version` padded with spaces, so running it shows it was accepted.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let mut input = "version".to_string();
+    input.push_str(&" ".repeat(64 * 1024 - input.len()));
+    input.push_str("\r\nversion\r\n");
+    let out = esh()
+        .args(["-p", dir.path().to_str().unwrap(), "shell"])
+        .write_stdin(input)
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches(env!("CARGO_PKG_VERSION")).count(), 2, "{text}");
+}
+
+#[test]
 fn shell_line_editor_unknown_fails() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
