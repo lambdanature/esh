@@ -634,6 +634,14 @@ mod tests {
         }
     }
 
+    /// Shows each line read as its length, or the error message, so a failing
+    /// test doesn't print a 64 KiB line.
+    fn lens(got: &[Result<String, String>]) -> Vec<Result<usize, &str>> {
+        got.iter()
+            .map(|r| r.as_ref().map(String::len).map_err(String::as_str))
+            .collect()
+    }
+
     #[test]
     fn stdin_reads_lines_and_strips_newlines() {
         let got = read_all(b"a\nb\r\nc");
@@ -647,14 +655,15 @@ mod tests {
         let got = read_all(input.as_bytes());
         assert!(
             matches!(got.as_slice(), [Err(_), Ok(s)] if s == "ok"),
-            "{got:?}"
+            "{:?}",
+            lens(&got)
         );
     }
 
     #[test]
     fn stdin_long_line_without_newline() {
         let got = read_all("x".repeat(MAX_LINE_LEN * 3).as_bytes());
-        assert!(matches!(got.as_slice(), [Err(_)]), "{got:?}");
+        assert!(matches!(got.as_slice(), [Err(_)]), "{:?}", lens(&got));
     }
 
     #[test]
@@ -662,7 +671,11 @@ mod tests {
         let mut input = "x".repeat(MAX_LINE_LEN);
         input.push('\n');
         let got = read_all(input.as_bytes());
-        assert_eq!(got, vec![Ok("x".repeat(MAX_LINE_LEN))]);
+        assert!(
+            matches!(got.as_slice(), [Ok(s)] if *s == "x".repeat(MAX_LINE_LEN)),
+            "{:?}",
+            lens(&got)
+        );
     }
 
     #[test]
@@ -673,9 +686,7 @@ mod tests {
         assert!(
             matches!(got.as_slice(), [Ok(s)] if *s == "x".repeat(MAX_LINE_LEN)),
             "{:?}",
-            got.iter()
-                .map(|r| r.as_ref().map(String::len))
-                .collect::<Vec<_>>()
+            lens(&got)
         );
     }
 
@@ -688,7 +699,8 @@ mod tests {
             let got = read_all(input.as_bytes());
             assert!(
                 matches!(got.as_slice(), [Err(_), Ok(s)] if s == "ok"),
-                "{ending:?}: {got:?}"
+                "{ending:?}: {:?}",
+                lens(&got)
             );
         }
     }
