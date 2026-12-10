@@ -8,6 +8,7 @@ use tracing_subscriber::{
     registry::Registry,
 };
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::path::Path;
 
 use crate::ShellError;
@@ -164,6 +165,30 @@ const fn log_levels(quiet: bool, verbose: u8) -> (bool, LevelFilter) {
     (verbose > 0, level_filter)
 }
 
+/// Log a panic as an error-level `tracing` event: its message, where it
+/// happened and, when `RUST_BACKTRACE` asks for one, a backtrace.
+///
+/// Does the job of the `tracing-panic` crate, which turned on `tracing`'s
+/// default features and with them `tracing-attributes` (see #57).
+fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let location = info.location().map(ToString::to_string);
+    let backtrace = Backtrace::capture();
+    let note = (backtrace.status() == BacktraceStatus::Disabled)
+        .then_some("run with RUST_BACKTRACE=1 environment variable to display a backtrace");
+    tracing::error!(
+        panic.payload = message,
+        panic.location = location,
+        panic.backtrace = tracing::field::display(&backtrace),
+        panic.note = note,
+        "A panic occurred",
+    );
+}
+
 /// Initialise the global tracing/logging subscriber.
 ///
 /// Sets up a compact stderr logger and installs a panic hook that logs panics.  When the
@@ -214,7 +239,7 @@ pub fn init_tracing<T: AsRef<str>>(
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        tracing_panic::panic_hook(info);
+        log_panic(info);
         prev_hook(info); // daisy-chain to old panic hook
     }));
 
@@ -222,7 +247,8 @@ pub fn init_tracing<T: AsRef<str>>(
 }
 
 #[cfg(test)]
-#[allow(clippy::all)]
+// Tests may unwrap, and the log_panic tests must panic on purpose.
+#[allow(clippy::all, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -453,5 +479,63 @@ mod tests {
         assert_eq!(log_levels(false, 2), (true, LevelFilter::DEBUG));
         assert_eq!(log_levels(false, 3), (true, LevelFilter::TRACE));
         assert_eq!(log_levels(false, u8::MAX), (true, LevelFilter::TRACE));
+    }
+
+    // -- log_panic -----------------------------------------------------------
+
+    /// A writer that keeps what the subscriber logs, for the test to read.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f`, which panics, with `log_panic` as the hook and a subscriber
+    /// that logs to a buffer; return what was logged. Each test runs in its
+    /// own process under nextest, so changing the global hook is safe.
+    fn logged_panic(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(log_panic));
+        let _ = std::panic::catch_unwind(f);
+        std::panic::set_hook(prev);
+        let bytes = out.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn log_panic_logs_message_and_location() {
+        let logs = logged_panic(|| std::panic::panic_any("static panic message"));
+        assert!(logs.contains("ERROR"), "{logs}");
+        assert!(logs.contains("A panic occurred"), "{logs}");
+        assert!(logs.contains("static panic message"), "{logs}");
+        assert!(logs.contains("util.rs"), "{logs}");
+    }
+
+    #[test]
+    fn log_panic_logs_formatted_message() {
+        let n = 42;
+        let logs = logged_panic(move || panic!("formatted {n}"));
+        assert!(logs.contains("formatted 42"), "{logs}");
+    }
+
+    #[test]
+    fn log_panic_mentions_backtrace() {
+        // Either a backtrace or the note on how to get one.
+        let logs = logged_panic(|| std::panic::panic_any("bt"));
+        assert!(logs.contains("backtrace"), "{logs}");
     }
 }
