@@ -88,6 +88,24 @@ pub trait Shell {
         Quoting::native()
     }
 
+    /// Start the interactive prompt, as `mytool shell` and `mytool -i` do,
+    /// with the input method from `<NAME>_LINE_EDITOR` or the default.
+    /// [`prompt_handler`] calls this.
+    ///
+    /// # Errors
+    ///
+    /// The default implementation is for shells without a prompt and
+    /// always returns [`ShellError::Internal`]. Shells built with
+    /// [`ShellConfig`] return the prompt's result, or
+    /// [`ShellError::ArgumentError`] when `<NAME>_LINE_EDITOR` names no
+    /// input method.
+    fn run_prompt(&self) -> HandlerResult {
+        Err(ShellError::Internal(format!(
+            "{} has no interactive prompt",
+            self.name()
+        )))
+    }
+
     /// Like [`run`](Self::run), for `main()`: on error, prints
     /// `<name>: <error>` to stderr and returns exit code 1.
     ///
@@ -181,6 +199,8 @@ struct BasicShell {
     config_aliases: Aliases,
     /// The first invalid alias in the config, reported when the shell runs.
     alias_error: Option<String>,
+    /// Runs when the command line has no subcommand ([`ShellConfig::default_handler`]).
+    default_handler: Option<Handler>,
     /// The aliases of the running prompt session (`alias`, `unalias`).
     aliases: Mutex<Aliases>,
 }
@@ -275,6 +295,27 @@ enum CliAction {
     Dispatch,
     /// Start the prompt (`-i`), with this input method if one was chosen.
     Prompt(Option<InputMethod>),
+    /// No subcommand: run this [`ShellConfig::default_handler`].
+    Default(Handler),
+}
+
+/// A ready-made [`Handler`] that opens the interactive prompt, for
+/// [`ShellConfig::default_handler`]: then `mytool` (or `mytool -p dir`)
+/// without a command opens the prompt, like `mytool shell`.
+///
+/// ```rust,no_run
+/// use esh::prelude::*;
+///
+/// fn main() -> ExitCode {
+///     shell_config!("mytool")
+///         .default_handler(esh::prompt_handler())
+///         .build()
+///         .run_main()
+/// }
+/// ```
+#[must_use]
+pub fn prompt_handler() -> Handler {
+    Arc::new(|sh, _| sh.run_prompt())
 }
 
 /// Id of the `-i` / `--interactive` flag esh adds to the command line. Not
@@ -419,6 +460,7 @@ impl BasicShell {
             init_tracing,
             aliases: alias_defs,
             quoting,
+            default_handler,
         } = cfg;
         let has_vfs = vfs_lookup.is_some();
 
@@ -472,6 +514,7 @@ impl BasicShell {
                 aliases: Mutex::new(config_aliases.clone()),
                 config_aliases,
                 alias_error,
+                default_handler,
             }
         })
     }
@@ -510,6 +553,13 @@ impl BasicShell {
                     .hide(single)
             })
         });
+        // A default handler runs without a subcommand, even with no
+        // arguments at all.
+        let cmd = if self.default_handler.is_some() {
+            cmd.subcommand_required(false).arg_required_else_help(false)
+        } else {
+            cmd
+        };
         // `-i` / `--interactive` stands in for the subcommand, so with it
         // a subcommand is no longer required; `check_interactive` checks it.
         match interactive_arg(&cmd) {
@@ -518,10 +568,11 @@ impl BasicShell {
         }
     }
 
-    /// What the command line asks for once parsed: a subcommand, or the
-    /// prompt via `-i` / `--interactive`. A usage error for `-i` with a
-    /// subcommand, for neither of them, or for a `<NAME>_LINE_EDITOR` that
-    /// names no input method.
+    /// What the command line asks for once parsed: a subcommand, the prompt
+    /// via `-i` / `--interactive`, or the default handler when there is
+    /// neither. A usage error for `-i` with a subcommand, for neither of them
+    /// without a default handler, or for a `<NAME>_LINE_EDITOR` that names no
+    /// input method.
     fn check_interactive(&self, matches: &ArgMatches) -> Result<CliAction, clap::Error> {
         let interactive = matches
             .try_get_one::<bool>(INTERACTIVE_ID)
@@ -535,28 +586,36 @@ impl BasicShell {
                 ErrorKind::ArgumentConflict,
                 format!("the interactive flag can't be used with a subcommand ('{sub}')"),
             )),
-            (false, None) => Err(self.build_cmd().error(
-                ErrorKind::MissingSubcommand,
-                format!(
-                    "'{}' requires a subcommand but one was not provided",
-                    self.name
-                ),
-            )),
-            (true, None) => {
-                // Read like `shell --line-editor`'s environment variable:
-                // unset or empty means the default.
-                let env_name = format!("{}_LINE_EDITOR", crate::make_env_ident(&self.name));
-                let Some(value) = std::env::var_os(&env_name).filter(|v| !v.is_empty()) else {
-                    return Ok(CliAction::Prompt(None));
-                };
-                InputMethod::parse(&value.to_string_lossy())
-                    .map(|m| CliAction::Prompt(Some(m)))
-                    .map_err(|e| {
-                        self.build_cmd()
-                            .error(ErrorKind::InvalidValue, format!("{env_name}: {e}"))
-                    })
-            }
+            (false, None) => self.default_handler.as_ref().map_or_else(
+                || {
+                    Err(self.build_cmd().error(
+                        ErrorKind::MissingSubcommand,
+                        format!(
+                            "'{}' requires a subcommand but one was not provided",
+                            self.name
+                        ),
+                    ))
+                },
+                |handler| Ok(CliAction::Default(Arc::clone(handler))),
+            ),
+            (true, None) => self.line_editor_from_env().map(CliAction::Prompt),
         }
+    }
+
+    /// The input method `<NAME>_LINE_EDITOR` names, read like
+    /// `shell --line-editor`'s environment variable: unset or empty means
+    /// the default (`None`).
+    fn line_editor_from_env(&self) -> Result<Option<InputMethod>, clap::Error> {
+        let env_name = format!("{}_LINE_EDITOR", crate::make_env_ident(&self.name));
+        let Some(value) = std::env::var_os(&env_name).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        InputMethod::parse(&value.to_string_lossy())
+            .map(Some)
+            .map_err(|e| {
+                self.build_cmd()
+                    .error(ErrorKind::InvalidValue, format!("{env_name}: {e}"))
+            })
     }
 
     /// Start the interactive prompt, as `shell` and `-i` do: read from a line
@@ -740,6 +799,13 @@ impl Shell for BasicShell {
         self.quoting
     }
 
+    fn run_prompt(&self) -> HandlerResult {
+        let explicit = self
+            .line_editor_from_env()
+            .map_err(ShellError::ArgumentError)?;
+        self.start_prompt(explicit)
+    }
+
     fn run(&self) -> Result<ExitCode, ShellError> {
         // The calling shell has already handled quotes and escapes, so the
         // arguments are used as they are. `args_os` doesn't panic on
@@ -833,6 +899,7 @@ impl Shell for BasicShell {
 
         match action {
             CliAction::Prompt(explicit) => self.start_prompt(explicit),
+            CliAction::Default(handler) => handler(self, &matches),
             CliAction::Dispatch => self.dispatch(&[&self.cli_group, &self.shared_group], &matches),
         }
     }
@@ -854,6 +921,7 @@ pub struct ShellConfig {
     init_tracing: bool,
     aliases: Vec<(String, String)>,
     quoting: Quoting,
+    default_handler: Option<Handler>,
 }
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
@@ -892,6 +960,7 @@ impl ShellConfig {
             init_tracing: true,
             aliases: Vec::new(),
             quoting: Quoting::native(),
+            default_handler: None,
         }
     }
 
@@ -940,6 +1009,18 @@ impl ShellConfig {
     /// Register a [`Handler`] for CLI-only commands.
     pub fn cli_handler(mut self, handler: Handler) -> Self {
         self.cli_group.hnds.push(handler);
+        self
+    }
+
+    /// Run `handler` when the command line has no subcommand, such as
+    /// `mytool -p dir` or plain `mytool`, with the parsed arguments.
+    /// Without one (the default) that is a usage error (exit code 2).
+    /// Setting it again replaces the earlier one.
+    ///
+    /// [`prompt_handler`] is a ready-made one that opens the interactive
+    /// prompt. A call with a subcommand, `--help` or `-i` works as before.
+    pub fn default_handler(mut self, handler: Handler) -> Self {
+        self.default_handler = Some(handler);
         self
     }
 
@@ -1693,6 +1774,153 @@ mod tests {
             .build();
         let result = sh.run_args(&[os("shellonly"), os("shell-only")]);
         assert!(matches!(result, Ok(code) if code == ExitCode::from(2)));
+    }
+
+    // -- default_handler / prompt_handler -----------------------------------
+
+    /// A default handler that records its calls and whether `-q` was given,
+    /// and returns exit code 7 so the test can see its result come through.
+    fn recording_handler(calls: Arc<AtomicUsize>, quiet: Arc<AtomicBool>) -> Handler {
+        Arc::new(move |_, m| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            quiet.store(m.get_flag("quiet"), Ordering::SeqCst);
+            Ok(ExitCode::from(7))
+        })
+    }
+
+    #[test]
+    fn default_handler_runs_without_subcommand() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(AtomicBool::new(false));
+        let sh = config("dh-args")
+            .no_init_tracing()
+            .default_handler(recording_handler(calls.clone(), quiet.clone()))
+            .build();
+        let r = sh.run_args(&[os("dh-args"), os("-q")]);
+        assert!(matches!(r, Ok(code) if code == ExitCode::from(7)), "{r:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            quiet.load(Ordering::SeqCst),
+            "handler didn't get the parsed args"
+        );
+    }
+
+    #[test]
+    fn default_handler_runs_with_no_arguments() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sh = config("dh-none")
+            .no_init_tracing()
+            .default_handler(recording_handler(calls.clone(), Arc::default()))
+            .build();
+        let r = sh.run_args(&[os("dh-none")]);
+        assert!(matches!(r, Ok(code) if code == ExitCode::from(7)), "{r:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_handler_leaves_subcommands_and_help_alone() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sh = config("dh-sub")
+            .no_init_tracing()
+            .default_handler(recording_handler(calls.clone(), Arc::default()))
+            .build();
+        for args in [vec!["dh-sub", "version"], vec!["dh-sub", "--help"]] {
+            let args: Vec<OsString> = args.into_iter().map(os).collect();
+            let r = sh.run_args(&args);
+            assert!(
+                matches!(r, Ok(code) if code == ExitCode::SUCCESS),
+                "{args:?}: {r:?}"
+            );
+        }
+        let clash = sh.run_args(&[os("dh-sub"), os("-i"), os("version")]);
+        assert!(
+            matches!(clash, Ok(code) if code == ExitCode::from(2)),
+            "{clash:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn no_default_handler_keeps_usage_errors() {
+        let sh = config("dh-unset").no_init_tracing().build();
+        for args in [vec!["dh-unset"], vec!["dh-unset", "-q"]] {
+            let args: Vec<OsString> = args.into_iter().map(os).collect();
+            let r = sh.run_args(&args);
+            assert!(
+                matches!(r, Ok(code) if code == ExitCode::from(2)),
+                "{args:?}: {r:?}"
+            );
+        }
+    }
+
+    /// A shell that only counts calls to `run_prompt`.
+    struct FakeShell {
+        prompts: AtomicUsize,
+    }
+
+    impl Shell for FakeShell {
+        fn run(&self) -> Result<ExitCode, ShellError> {
+            HANDLER_SUCCESS
+        }
+        fn run_args(&self, _: &[OsString]) -> Result<ExitCode, ShellError> {
+            HANDLER_SUCCESS
+        }
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn run_prompt(&self) -> HandlerResult {
+            self.prompts.fetch_add(1, Ordering::SeqCst);
+            HANDLER_SUCCESS
+        }
+    }
+
+    #[test]
+    fn prompt_handler_calls_run_prompt() {
+        let sh = FakeShell {
+            prompts: AtomicUsize::new(0),
+        };
+        let r = prompt_handler()(&sh, &ArgMatches::default());
+        assert!(matches!(r, Ok(code) if code == ExitCode::SUCCESS), "{r:?}");
+        assert_eq!(sh.prompts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn run_prompt_default_is_an_error() {
+        /// Uses the trait's default `run_prompt`.
+        struct NoPrompt;
+        impl Shell for NoPrompt {
+            fn run(&self) -> Result<ExitCode, ShellError> {
+                HANDLER_SUCCESS
+            }
+            fn run_args(&self, _: &[OsString]) -> Result<ExitCode, ShellError> {
+                HANDLER_SUCCESS
+            }
+            fn name(&self) -> &'static str {
+                "noprompt"
+            }
+        }
+        let r = NoPrompt.run_prompt();
+        assert!(
+            matches!(&r, Err(ShellError::Internal(m)) if m.contains("no interactive prompt")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_handler_as_default_rejects_bad_line_editor_env() {
+        // The variable is named after this test's own shell, so no other
+        // test sees it. It fails before the prompt reads anything.
+        std::env::set_var("DH_BADENV_LINE_EDITOR", "nope");
+        let sh = config("dh-badenv")
+            .no_init_tracing()
+            .default_handler(prompt_handler())
+            .build();
+        let r = sh.run_args(&[os("dh-badenv")]);
+        std::env::remove_var("DH_BADENV_LINE_EDITOR");
+        assert!(
+            matches!(&r, Err(ShellError::ArgumentError(e)) if e.to_string().contains("DH_BADENV_LINE_EDITOR")),
+            "{r:?}"
+        );
     }
 
     // -- -i / --interactive ---------------------------------------------------

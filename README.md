@@ -145,6 +145,15 @@ Each builder method comes in three flavours, by where the command is available:
 
 Most commands belong in `shared_*`. Mode-specific handlers run before shared ones.
 
+Without a command (`mytool` or `mytool -p dir`), esh reports a usage error
+(exit code 2). To do something useful instead, register a default handler; it
+gets the parsed arguments like any other handler:
+
+```rust
+shell_config!()
+    .default_handler(Arc::new(|_shell, matches| { /* ... */ HANDLER_SUCCESS }))
+```
+
 ## Interactive Mode
 
 `mytool shell` starts a prompt that runs your shared and prompt-only commands,
@@ -156,6 +165,10 @@ other options (`mytool -p dir -i`); they can't be combined with a command. esh
 only adds a name your program doesn't use itself: if your arguments already
 define `-i` (say for `--input`), esh adds only `--interactive`, and if both
 are taken it adds no flag.
+
+To open the prompt whenever no command is given, register the ready-made
+handler: `.default_handler(esh::prompt_handler())`. Then plain `mytool` opens
+the prompt too.
 
 Line editing and history come from a line editor, chosen by Cargo feature:
 

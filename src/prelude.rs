@@ -12,8 +12,8 @@ pub use std::process::ExitCode;
 pub use std::sync::Arc;
 
 pub use crate::{
-    die, shell_config, Augmentor, Handler, HandlerResult, PathStyle, Quoting, Shell, ShellConfig,
-    ShellError, Vfs, VfsLookup, HANDLER_SUCCESS,
+    die, prompt_handler, shell_config, Augmentor, Handler, HandlerResult, PathStyle, Quoting,
+    Shell, ShellConfig, ShellError, Vfs, VfsLookup, HANDLER_SUCCESS,
 };
 pub use clap::{ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 pub use tracing::{debug, error, info, trace, warn};
