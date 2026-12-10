@@ -64,3 +64,34 @@ jobs:
       # Same tool as `make audit`; fails only on vulnerabilities, and needs
       # no token (rustsec/audit-check needed write access to post results).
       - run: cargo audit
+
+  # Runs the Makefile and pre-commit hook themselves on every system, so a
+  # change to them that breaks on one system shows up here (see #56). It
+  # repeats the checks of the jobs above; what it adds is the make/bash layer.
+  precommit:
+    name: make precommit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      # The hook builds with the MSRV toolchain from Cargo.toml.
+      - name: Install the MSRV toolchain
+        run: rustup toolchain install "$(grep -m 1 '^rust-version' Cargo.toml | cut -d '"' -f 2)" --profile minimal
+      - name: Read the cargo tool versions
+        id: tools
+        run: |
+          tools=$(grep -E '^cargo-(nextest|audit|msrv)@' tool-versions | paste -sd, -)
+          echo "list=$tools" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: ${{ steps.tools.outputs.list }}
+      - run: make --version
+      - run: make init-git
+      - run: make precommit
