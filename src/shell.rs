@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use clap::{
-    error::ErrorKind, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Subcommand,
+    error::ErrorKind, Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Subcommand,
 };
 use thiserror::Error;
 
@@ -263,12 +263,47 @@ fn handle_basic_cli_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerRes
                 .map(InputMethod::parse)
                 .transpose()
                 .map_err(ShellError::Internal)?;
-            let interactive = std::io::stdin().is_terminal();
-            let mut src = open_source(choose_input(explicit, interactive), interactive)?;
-            sh.run_repl(src.as_mut(), interactive)
+            sh.start_prompt(explicit)
         }
         Err(_) => Err(ShellError::CommandNotFound),
     }
+}
+
+/// What a parsed command line asks for.
+enum CliAction {
+    /// Run the subcommand's handler.
+    Dispatch,
+    /// Start the prompt (`-i`), with this input method if one was chosen.
+    Prompt(Option<InputMethod>),
+}
+
+/// Id of the `-i` / `--interactive` flag esh adds to the command line. Not
+/// `interactive`, so it can't clash with an id the program uses.
+const INTERACTIVE_ID: &str = "esh_interactive";
+
+/// The `-i` / `--interactive` flag, with only the names no argument of `cmd`
+/// uses yet (aliases included). `None` when both are taken.
+fn interactive_arg(cmd: &Command) -> Option<Arg> {
+    let short_taken = cmd.get_arguments().any(|a| {
+        a.get_short() == Some('i') || a.get_all_short_aliases().is_some_and(|s| s.contains(&'i'))
+    });
+    let long_taken = cmd.get_arguments().any(|a| {
+        a.get_long() == Some("interactive")
+            || a.get_all_aliases()
+                .is_some_and(|l| l.contains(&"interactive"))
+    });
+    if short_taken && long_taken {
+        return None;
+    }
+    let arg = Arg::new(INTERACTIVE_ID)
+        .action(ArgAction::SetTrue)
+        .help("Start the interactive shell, like the `shell` command");
+    let arg = if short_taken { arg } else { arg.short('i') };
+    Some(if long_taken {
+        arg
+    } else {
+        arg.long("interactive")
+    })
 }
 
 #[derive(Parser, Debug)]
@@ -464,7 +499,7 @@ impl BasicShell {
         } else {
             cmd
         };
-        cmd.mut_subcommand("shell", |sub| {
+        let cmd = cmd.mut_subcommand("shell", |sub| {
             sub.mut_arg("line_editor", |arg| {
                 arg.env(env_name)
                     .value_name("METHOD")
@@ -474,7 +509,62 @@ impl BasicShell {
                     .help("How to read input lines")
                     .hide(single)
             })
-        })
+        });
+        // `-i` / `--interactive` stands in for the subcommand, so with it
+        // a subcommand is no longer required; `check_interactive` checks it.
+        match interactive_arg(&cmd) {
+            Some(arg) => cmd.arg(arg).subcommand_required(false),
+            None => cmd,
+        }
+    }
+
+    /// What the command line asks for once parsed: a subcommand, or the
+    /// prompt via `-i` / `--interactive`. A usage error for `-i` with a
+    /// subcommand, for neither of them, or for a `<NAME>_LINE_EDITOR` that
+    /// names no input method.
+    fn check_interactive(&self, matches: &ArgMatches) -> Result<CliAction, clap::Error> {
+        let interactive = matches
+            .try_get_one::<bool>(INTERACTIVE_ID)
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false);
+        match (interactive, matches.subcommand_name()) {
+            (false, Some(_)) => Ok(CliAction::Dispatch),
+            (true, Some(sub)) => Err(self.build_cmd().error(
+                ErrorKind::ArgumentConflict,
+                format!("the interactive flag can't be used with a subcommand ('{sub}')"),
+            )),
+            (false, None) => Err(self.build_cmd().error(
+                ErrorKind::MissingSubcommand,
+                format!(
+                    "'{}' requires a subcommand but one was not provided",
+                    self.name
+                ),
+            )),
+            (true, None) => {
+                // Read like `shell --line-editor`'s environment variable:
+                // unset or empty means the default.
+                let env_name = format!("{}_LINE_EDITOR", crate::make_env_ident(&self.name));
+                let Some(value) = std::env::var_os(&env_name).filter(|v| !v.is_empty()) else {
+                    return Ok(CliAction::Prompt(None));
+                };
+                InputMethod::parse(&value.to_string_lossy())
+                    .map(|m| CliAction::Prompt(Some(m)))
+                    .map_err(|e| {
+                        self.build_cmd()
+                            .error(ErrorKind::InvalidValue, format!("{env_name}: {e}"))
+                    })
+            }
+        }
+    }
+
+    /// Start the interactive prompt, as `shell` and `-i` do: read from a line
+    /// editor or stdin (`explicit` picks one), see [`run_repl`](Self::run_repl).
+    fn start_prompt(&self, explicit: Option<InputMethod>) -> HandlerResult {
+        let interactive = std::io::stdin().is_terminal();
+        let mut src = open_source(choose_input(explicit, interactive), interactive)?;
+        self.run_repl(src.as_mut(), interactive)
     }
 
     /// The prompt's `Command`: shared plus prompt-only args and subcommands.
@@ -694,6 +784,13 @@ impl Shell for BasicShell {
                 }
             },
         };
+        let action = match self.check_interactive(&matches) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("Invalid usage: {}", e.render());
+                return Ok(ExitCode::from(2));
+            }
+        };
 
         if self.init_tracing {
             let init_result = INIT_LOGGING.get_or_init(|| {
@@ -734,7 +831,10 @@ impl Shell for BasicShell {
                 .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))? = Some(vfs);
         }
 
-        self.dispatch(&[&self.cli_group, &self.shared_group], &matches)
+        match action {
+            CliAction::Prompt(explicit) => self.start_prompt(explicit),
+            CliAction::Dispatch => self.dispatch(&[&self.cli_group, &self.shared_group], &matches),
+        }
     }
 }
 
@@ -1593,6 +1693,118 @@ mod tests {
             .build();
         let result = sh.run_args(&[os("shellonly"), os("shell-only")]);
         assert!(matches!(result, Ok(code) if code == ExitCode::from(2)));
+    }
+
+    // -- -i / --interactive ---------------------------------------------------
+
+    fn interactive_names(cmd: &Command) -> Option<(Option<char>, Option<String>)> {
+        cmd.get_arguments()
+            .find(|a| a.get_id() == INTERACTIVE_ID)
+            .map(|a| (a.get_short(), a.get_long().map(str::to_string)))
+    }
+
+    fn with_cli_arg(name: &str, arg: fn() -> Arg) -> Arc<BasicShell> {
+        build_basic_shell(
+            config(name)
+                .no_init_tracing()
+                .cli_args(Arc::new(move |cmd: Command| cmd.arg(arg()))),
+        )
+    }
+
+    #[test]
+    fn interactive_flag_has_both_names_by_default() {
+        let sh = build_basic_shell(config("i-default").no_init_tracing());
+        assert_eq!(
+            interactive_names(&sh.build_cmd()),
+            Some((Some('i'), Some("interactive".into())))
+        );
+    }
+
+    #[test]
+    fn interactive_flag_leaves_the_programs_short_i_alone() {
+        let sh = with_cli_arg("i-short", || {
+            Arg::new("input").short('i').action(ArgAction::SetTrue)
+        });
+        assert_eq!(
+            interactive_names(&sh.build_cmd()),
+            Some((None, Some("interactive".into())))
+        );
+        // -i is the program's flag, so it goes with a subcommand.
+        let ok = sh.run_args(&[os("i-short"), os("-i"), os("version")]);
+        assert!(
+            matches!(ok, Ok(code) if code == ExitCode::SUCCESS),
+            "{ok:?}"
+        );
+        let clash = sh.run_args(&[os("i-short"), os("--interactive"), os("version")]);
+        assert!(
+            matches!(clash, Ok(code) if code == ExitCode::from(2)),
+            "{clash:?}"
+        );
+    }
+
+    #[test]
+    fn interactive_flag_leaves_the_programs_long_name_alone() {
+        let sh = with_cli_arg("i-long", || {
+            Arg::new("mode")
+                .long("interactive")
+                .action(ArgAction::SetTrue)
+        });
+        assert_eq!(interactive_names(&sh.build_cmd()), Some((Some('i'), None)));
+    }
+
+    #[test]
+    fn interactive_flag_counts_aliases_as_taken() {
+        let sh = with_cli_arg("i-alias", || {
+            Arg::new("x")
+                .long("x")
+                .short_alias('i')
+                .alias("interactive")
+                .action(ArgAction::SetTrue)
+        });
+        assert_eq!(interactive_names(&sh.build_cmd()), None);
+    }
+
+    #[test]
+    fn interactive_flag_is_left_out_when_both_names_are_taken() {
+        let sh = with_cli_arg("i-both", || {
+            Arg::new("input")
+                .short('i')
+                .long("interactive")
+                .action(ArgAction::SetTrue)
+        });
+        let cmd = sh.build_cmd();
+        assert_eq!(interactive_names(&cmd), None);
+        assert!(cmd.is_subcommand_required_set());
+        let ok = sh.run_args(&[os("i-both"), os("-i"), os("version")]);
+        assert!(
+            matches!(ok, Ok(code) if code == ExitCode::SUCCESS),
+            "{ok:?}"
+        );
+        // Without esh's flag a subcommand is still required, as before.
+        let alone = sh.run_args(&[os("i-both"), os("-i")]);
+        assert!(
+            matches!(alone, Ok(code) if code == ExitCode::from(2)),
+            "{alone:?}"
+        );
+    }
+
+    #[test]
+    fn interactive_flag_with_a_subcommand_is_a_usage_error() {
+        let sh = build_basic_shell(config("i-sub").no_init_tracing());
+        for flag in ["-i", "--interactive"] {
+            let r = sh.run_args(&[os("i-sub"), os(flag), os("version")]);
+            assert!(
+                matches!(r, Ok(code) if code == ExitCode::from(2)),
+                "{flag}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_subcommand_without_interactive_flag_is_a_usage_error() {
+        let sh = build_basic_shell(config("i-none").no_init_tracing());
+        let r = sh.run_args(&[os("i-none"), os("-q")]);
+        assert!(matches!(r, Ok(code) if code == ExitCode::from(2)), "{r:?}");
     }
 
     fn subcommand_names(cmd: &Command) -> Vec<String> {

@@ -26,8 +26,8 @@ crate -- it defines a `Vfs` trait that consumers implement.
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
   `.run_main()`'d from `main()`. Built-in commands: `version` and (when a VFS is configured)
-  `pwd` everywhere, `shell` on the command line, `exit` (or `quit`), `alias` and
-  `unalias` at the prompt.
+  `pwd` everywhere, `shell` (or the `-i` / `--interactive` flag) on the command
+  line, `exit` (or `quit`), `alias` and `unalias` at the prompt.
 - **`parse`** -- The shell parser for lines typed at the prompt, with quoting
   rules like bash/zsh (`Quoting::Posix`) or PowerShell (`Quoting::PowerShell`),
   picked by platform or with `ShellConfig::quoting`. `shell_parse_line()`
@@ -64,7 +64,7 @@ esh -p /some/directory pwd
 # Print version
 esh version
 
-# Interactive mode
+# Interactive mode (or: esh -p /some/directory -i)
 esh -p /some/directory shell
 
 # Verbose logging (-v, -vv, -vvv for increasing detail)
@@ -150,6 +150,12 @@ Most commands belong in `shared_*`. Mode-specific handlers run before shared one
 `mytool shell` starts a prompt that runs your shared and prompt-only commands,
 one per line, until `exit` or Ctrl-D. Lines are split with the shell parser
 below; an error in one command is reported and the prompt carries on.
+
+`mytool -i` and `mytool --interactive` do the same, and read naturally after
+other options (`mytool -p dir -i`); they can't be combined with a command. esh
+only adds a name your program doesn't use itself: if your arguments already
+define `-i` (say for `--input`), esh adds only `--interactive`, and if both
+are taken it adds no flag.
 
 Line editing and history come from a line editor, chosen by Cargo feature:
 
