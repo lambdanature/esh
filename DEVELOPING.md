@@ -18,8 +18,8 @@ also passes in CI:
   a commit ID can't. Dependabot (`.github/dependabot.yml`) checks them
   weekly and opens a PR that bumps both the commit ID and the comment.
 - **MSRV:** `rust-version` in `Cargo.toml`. The MSRV checks (the
-  pre-commit hook, `cargo msrv verify` and the MSRV CI job) build with that
-  version, not with the pinned one.
+  pre-commit hook's `cargo check --all-targets` and `cargo msrv verify`)
+  build with that version, not with the pinned one.
 
 Nothing moves on its own, so bump the versions by hand, for example once
 per Rust release (every six weeks) or when a tool has a fix you need:

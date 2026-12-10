@@ -84,4 +84,4 @@ two on why, if that isn't obvious.
 | `src/dir_vfs.rs` | The reference binary's `Vfs` over a host folder (`std::fs` only); not part of the library |
 | `examples/greet.rs` | Small example of a custom command |
 | `tests/cli.rs` | Integration tests of the binary |
-| `.github/workflows/` | CI: fmt, clippy, tests on Linux/macOS/Windows, audit, MSRV |
+| `.github/workflows/` | CI: `make precommit` (fmt, clippy, MSRV, tests, audit) on Linux, macOS and Windows |
