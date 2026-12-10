@@ -17,6 +17,7 @@
 
 ### Changes
 
+- **Fewer dependencies.** esh no longer depends on `tracing-panic`; it logs panics with its own hook, as before. It also turns off `tracing`'s default features, so `tracing-attributes` is no longer built. That let `clap` move to 4.6.10 and `thiserror` to 2.0.21 (#57).
 - **Minimum supported Rust version is now 1.95.0** (needed by the optional `reedline` line editor).
 - Built-in commands now have help texts.
 - `die!()` no longer logs its message at error level; `run_main()` prints it once (#28).
