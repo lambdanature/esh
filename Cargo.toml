@@ -17,13 +17,15 @@ name = "esh"
 path = "src/main.rs"
 
 [features]
-default = ["rustyline"]
+default = ["rustyline", "local-time"]
+local-time = ["dep:jiff"]
 tracing-log = ["dep:tracing-log"]
 rustyline = ["dep:rustyline"]
 reedline = ["dep:reedline"]
 
 [dependencies]
 clap = { version = "4.5.58", features = ["derive", "env", "string"] }
+jiff = { version = "1.1.1", optional = true }
 os_str_bytes = { version = "7.1.1", default-features = false }
 reedline = { version = "0.53", optional = true }
 rustyline = { version = "19", optional = true }

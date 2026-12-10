@@ -589,11 +589,11 @@ fn prompt_powershell_backtick_and_doubled_quotes() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
-        .write_stdin("alias t=\"a`tb\" s='say ''hi''' d=\"say \"\"hi\"\"\"\nalias\n")
+        .write_stdin("alias t=\"a`tb\" s='say ''hi''' n=\"say \"\"hi\"\"\"\nalias\n")
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "alias d='say \"hi\"'\nalias s='say ''hi'''\nalias t='a\tb'\n",
+            "alias n='say \"hi\"'\nalias s='say ''hi'''\nalias t='a\tb'\n",
         ));
 }
 
@@ -886,4 +886,136 @@ fn cd_to_a_file_or_missing_folder_fails() {
 fn cd_is_not_a_command_line_command() {
     let dir = sample_dir();
     esh_in(&dir, &["cd", "sub"]).assert().failure().code(2);
+}
+
+// -- ls -l / -a and the ll / la aliases ----------------------------------------
+
+/// [`sample_dir`] plus a hidden file `.hidden`, with `a.txt` last changed at
+/// 2023-11-14 22:13:20 UTC.
+fn sample_dir_with_hidden() -> tempfile::TempDir {
+    let dir = sample_dir();
+    std::fs::write(dir.path().join(".hidden"), "h").unwrap();
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("a.txt"))
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+    dir
+}
+
+/// A `ls -l` line for an entry of this kind letter, size and name.
+fn long_line(kind: &str, size: &str, name: &str) -> String {
+    format!(
+        r"(?m)^{kind} +{size} \d{{4}}-\d\d-\d\d \d\d:\d\d {}$",
+        regex_escape(name)
+    )
+}
+
+fn regex_escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_ascii_alphanumeric() {
+                vec![c]
+            } else {
+                vec!['\\', c]
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn ls_hides_dot_entries_without_a() {
+    let dir = sample_dir_with_hidden();
+    esh_in(&dir, &["ls"])
+        .assert()
+        .success()
+        .stdout("a.txt\nsub/\n");
+    esh_in(&dir, &["ls", "-a"])
+        .assert()
+        .success()
+        .stdout(".hidden\na.txt\nsub/\n");
+}
+
+#[test]
+fn ls_l_shows_kind_size_and_time() {
+    let dir = sample_dir_with_hidden();
+    esh_in(&dir, &["ls", "-l"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(long_line("-", "5", "a.txt")).unwrap())
+        .stdout(predicate::str::is_match(long_line("d", r"\d+", "sub/")).unwrap())
+        .stdout(predicate::str::contains(".hidden").not());
+}
+
+#[test]
+fn ls_l_on_a_file() {
+    let dir = sample_dir_with_hidden();
+    esh_in(&dir, &["ls", "-l", "a.txt"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"\A- 5 \d{4}-\d\d-\d\d \d\d:\d\d a\.txt\n\z").unwrap());
+}
+
+#[test]
+fn ls_flags_combine() {
+    let dir = sample_dir_with_hidden();
+    esh_in(&dir, &["ls", "-la"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(long_line("-", "1", ".hidden")).unwrap())
+        .stdout(predicate::str::is_match(long_line("-", "5", "a.txt")).unwrap());
+}
+
+// TZ picks the time zone on Unix; Windows reads it from the system.
+#[test]
+#[cfg(all(unix, feature = "local-time"))]
+fn ls_l_shows_local_time() {
+    let dir = sample_dir_with_hidden();
+    for (tz, want) in [
+        ("UTC", "2023-11-14 22:13"),
+        ("Asia/Tokyo", "2023-11-15 07:13"),
+    ] {
+        esh_in(&dir, &["ls", "-l", "a.txt"])
+            .env("TZ", tz)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!(" {want} a.txt")));
+    }
+}
+
+// On the command line an alias only works right after the program name, so
+// these run in the folder (`-p` defaults to `.`) instead of passing `-p`.
+#[test]
+fn ll_and_la_aliases_on_the_command_line() {
+    let dir = sample_dir_with_hidden();
+    let run = |alias: &str| {
+        let mut cmd = esh();
+        cmd.current_dir(dir.path())
+            .env("ESH_PATH_STYLE", "posix")
+            .arg(alias);
+        cmd
+    };
+    run("ll")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(long_line("-", "5", "a.txt")).unwrap())
+        .stdout(predicate::str::contains(".hidden").not());
+    run("la")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(long_line("-", "1", ".hidden")).unwrap());
+}
+
+#[test]
+fn ll_and_la_aliases_at_the_prompt() {
+    let dir = sample_dir_with_hidden();
+    esh_in(&dir, &["shell"])
+        .write_stdin("alias\nll sub\nla sub\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ll="))
+        .stdout(predicate::str::contains("la="))
+        .stdout(predicate::str::is_match(long_line("-", "3", "b.txt")).unwrap());
 }

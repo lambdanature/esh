@@ -69,6 +69,13 @@ esh -p /some/directory pwd
 esh -p /some/directory ls
 esh -p /some/directory cat sub/notes.txt
 
+# Details (kind, size, last change) and hidden entries; -la combines both
+esh -p /some/directory ls -l
+esh -p /some/directory ls -a
+
+# The ll and la aliases (ls -l, ls -la) work on the current folder or at the prompt
+esh ll
+
 # Print version
 esh version
 
@@ -275,6 +282,13 @@ let cfg = shell_config!()
 
 When a VFS is configured, the shell adds `pwd`, `ls` and `cat`, and `cd` at
 the prompt. The current folder starts at `/` each time the shell runs.
+
+`ls -a` also lists names that start with `.`. `ls -l` shows one line per
+entry: its kind (`d` folder, `-` file, `l` link, `?` other), its size and when
+it last changed, from `Vfs::metadata`; a `-` stands in for what your VFS
+doesn't report. Times are `YYYY-MM-DD HH:MM` in local time with the
+`local-time` Cargo feature (on by default, using
+[jiff](https://crates.io/crates/jiff)), and in UTC without it.
 
 Your own commands use the VFS the same way the built-ins do, through
 `Shell`:

@@ -10,6 +10,7 @@
 //! |------|---------|-------------|
 //! | `rustyline` | on | Line editing and history at the interactive prompt, using [rustyline](https://docs.rs/rustyline). |
 //! | `reedline` | off | Line editing and history at the interactive prompt, using [reedline](https://docs.rs/reedline). Users choose with `shell --line-editor` when both are on. |
+//! | `local-time` | on | `ls -l` shows times in the local time zone, using [jiff](https://docs.rs/jiff). Without it, times are in UTC. |
 //! | `tracing-log` | off | Bridges the [`log`](https://docs.rs/log) crate to [`tracing`] so libraries that use `log::*` macros are captured by the tracing subscriber. |
 
 #![warn(missing_docs)]
@@ -21,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod alias;
+mod ls;
 mod parse;
 mod path_style;
 mod repl;
