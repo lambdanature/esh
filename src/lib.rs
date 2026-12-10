@@ -35,7 +35,7 @@ pub use parse::{
 };
 pub use path_style::PathStyle;
 pub use shell::{
-    Augmentor, Handler, HandlerResult, Shell, ShellConfig, ShellError, Vfs, VfsLookup,
-    HANDLER_SUCCESS,
+    prompt_handler, Augmentor, Handler, HandlerResult, Shell, ShellConfig, ShellError, Vfs,
+    VfsLookup, HANDLER_SUCCESS,
 };
 pub use util::{get_cmd_basename, get_cmd_fallback, init_tracing, make_env_ident};
