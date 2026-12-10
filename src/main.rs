@@ -48,6 +48,8 @@ fn main() -> ExitCode {
     shell_config!()
         .cli_args(Arc::new(CliArgs::augment_args))
         .vfs_lookup(Arc::new(create_vfs))
+        .alias("ll", "ls -l")
+        .alias("la", "ls -la")
         .build()
         .run_main()
 }

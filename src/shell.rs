@@ -15,11 +15,12 @@ use std::thread::ThreadId;
 use tracing::info;
 
 use crate::alias::{self, Aliases};
+use crate::ls::{self, at_path};
 use crate::parse::CommandLine;
 use crate::parse::Quoting;
 use crate::path_style::PathStyle;
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
-use crate::vfs::{self, FileKind, Vfs, VfsLookup};
+use crate::vfs::{self, Vfs, VfsLookup};
 
 /// Errors returned by shell operations.
 #[derive(Error, Debug)]
@@ -486,16 +487,9 @@ enum VfsSharedCommands {
     /// Print the current folder
     Pwd,
     /// List a folder (the current one by default); folders end in a separator
-    Ls(LsArgs),
+    Ls(ls::LsArgs),
     /// Print the contents of files
     Cat(CatArgs),
-}
-
-#[derive(Args)]
-struct LsArgs {
-    /// The folder or file to list
-    #[arg(value_name = "PATH")]
-    path: Option<String>,
 }
 
 #[derive(Args)]
@@ -521,7 +515,7 @@ struct CdArgs {
 fn handle_vfs_shared_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match VfsSharedCommands::from_arg_matches(matches) {
         Ok(VfsSharedCommands::Pwd) => vfs_pwd(sh),
-        Ok(VfsSharedCommands::Ls(args)) => vfs_ls(sh, args.path.as_deref()),
+        Ok(VfsSharedCommands::Ls(args)) => ls::run(sh, &args),
         Ok(VfsSharedCommands::Cat(args)) => vfs_cat(sh, &args.paths),
         Err(_) => Err(ShellError::CommandNotFound),
     }
@@ -537,17 +531,6 @@ fn handle_vfs_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerRes
 // The VFS commands use only the public [`Shell`] methods, so a program's
 // own commands can do everything they do.
 
-/// Put the path, as the user sees it, in front of an I/O error.
-fn at_path(err: ShellError, style: PathStyle, path: &Path) -> ShellError {
-    match err {
-        ShellError::Io(e) => ShellError::Io(io::Error::new(
-            e.kind(),
-            format!("{}: {e}", style.display(path)),
-        )),
-        other => other,
-    }
-}
-
 fn vfs_pwd(sh: &dyn Shell) -> HandlerResult {
     let cwd = sh.cwd()?;
     writeln!(io::stdout().lock(), "{}", sh.path_style().display(&cwd))?;
@@ -557,38 +540,6 @@ fn vfs_pwd(sh: &dyn Shell) -> HandlerResult {
 fn vfs_cd(sh: &dyn Shell, input: Option<&str>) -> HandlerResult {
     let path = sh.resolve_path(input.unwrap_or("/"))?;
     sh.set_cwd(&path)?;
-    HANDLER_SUCCESS
-}
-
-fn vfs_ls(sh: &dyn Shell, input: Option<&str>) -> HandlerResult {
-    let input = input.unwrap_or("");
-    let path = sh.resolve_path(input)?;
-    let style = sh.path_style();
-    let mut lines = Vec::new();
-    sh.with_vfs(&mut |fs| {
-        if !fs.metadata(&path)?.is_dir() {
-            lines.push(input.to_string());
-            return Ok(());
-        }
-        let mut entries = fs.read_dir(&path)?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        lines = entries
-            .iter()
-            .map(|e| {
-                let mut name = e.name.to_string_lossy().into_owned();
-                if e.kind == FileKind::Dir {
-                    name.push(style.separator());
-                }
-                name
-            })
-            .collect();
-        Ok(())
-    })
-    .map_err(|e| at_path(e, style, &path))?;
-    let mut out = io::stdout().lock();
-    for line in lines {
-        writeln!(out, "{line}")?;
-    }
     HANDLER_SUCCESS
 }
 
@@ -1329,6 +1280,7 @@ mod tests {
     use super::*;
     use crate::die;
     use crate::repl::StdinSource;
+    use crate::vfs::FileKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn config(name: &str) -> ShellConfig {
