@@ -727,3 +727,163 @@ fn help_lists_interactive_flag() {
         .success()
         .stdout(predicate::str::contains("-i, --interactive"));
 }
+
+// -- ls, cat, cd ------------------------------------------------------------
+
+/// A folder with `a.txt` (`hello`) and `sub/b.txt` (`bee`).
+fn sample_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub").join("b.txt"), "bee").unwrap();
+    dir
+}
+
+/// `esh -p DIR --path-style posix ARGS...`
+fn esh_in(dir: &tempfile::TempDir, args: &[&str]) -> Command {
+    let mut cmd = esh();
+    cmd.args(["-p", dir.path().to_str().unwrap(), "--path-style", "posix"])
+        .args(args);
+    cmd
+}
+
+#[test]
+fn ls_lists_the_current_folder() {
+    let dir = sample_dir();
+    esh_in(&dir, &["ls"])
+        .assert()
+        .success()
+        .stdout("a.txt\nsub/\n");
+}
+
+#[test]
+fn ls_lists_a_folder_or_names_a_file() {
+    let dir = sample_dir();
+    esh_in(&dir, &["ls", "sub"])
+        .assert()
+        .success()
+        .stdout("b.txt\n");
+    esh_in(&dir, &["ls", "sub/b.txt"])
+        .assert()
+        .success()
+        .stdout("sub/b.txt\n");
+}
+
+#[test]
+fn ls_uses_the_path_style() {
+    let dir = sample_dir();
+    esh()
+        .args([
+            "-p",
+            dir.path().to_str().unwrap(),
+            "--path-style",
+            "windows",
+        ])
+        .args(["ls", "\\"])
+        .assert()
+        .success()
+        .stdout("a.txt\nsub\\\n");
+}
+
+#[test]
+fn ls_missing_folder_fails() {
+    let dir = sample_dir();
+    esh_in(&dir, &["ls", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("/nope"));
+}
+
+#[test]
+fn cat_prints_files_in_order() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cat", "a.txt", "/sub/b.txt"])
+        .assert()
+        .success()
+        .stdout("hellobee");
+}
+
+#[test]
+fn cat_needs_a_path() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cat"]).assert().failure().code(2);
+}
+
+#[test]
+fn cat_missing_file_fails() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cat", "nope.txt"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("/nope.txt"));
+}
+
+#[test]
+fn cat_a_folder_fails() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cat", "sub"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a folder"));
+}
+
+#[test]
+fn dot_dot_stops_at_the_vfs_root() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cat", "../../../a.txt"])
+        .assert()
+        .success()
+        .stdout("hello");
+}
+
+#[test]
+#[cfg(unix)]
+fn links_out_of_the_vfs_root_are_refused() {
+    let outside = tempfile::tempdir().expect("failed to create tempdir");
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+    let dir = sample_dir();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+    esh_in(&dir, &["cat", "out/secret"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("outside the VFS root"));
+}
+
+#[test]
+fn ls_and_cat_leave_the_folder_untouched() {
+    let dir = sample_dir();
+    esh_in(&dir, &["ls"]).assert().success();
+    esh_in(&dir, &["cat", "a.txt"]).assert().success();
+    let entries = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(entries, 2, "esh changed the folder it opened");
+}
+
+#[test]
+fn cd_changes_the_folder_at_the_prompt() {
+    let dir = sample_dir();
+    esh_in(&dir, &["shell"])
+        .write_stdin("cd sub\npwd\nls\ncat b.txt\ncd ..\npwd\ncd sub\ncd\npwd\n")
+        .assert()
+        .success()
+        .stdout("/sub\nb.txt\nbee/\n/\n");
+}
+
+#[test]
+fn cd_to_a_file_or_missing_folder_fails() {
+    let dir = sample_dir();
+    esh_in(&dir, &["shell"])
+        .write_stdin("cd a.txt\ncd nope\npwd\n")
+        .assert()
+        .failure()
+        .code(1)
+        .stdout("/\n")
+        .stderr(predicate::str::contains("/a.txt: not a folder"))
+        .stderr(predicate::str::contains("/nope"));
+}
+
+#[test]
+fn cd_is_not_a_command_line_command() {
+    let dir = sample_dir();
+    esh_in(&dir, &["cd", "sub"]).assert().failure().code(2);
+}

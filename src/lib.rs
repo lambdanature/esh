@@ -26,6 +26,7 @@ mod path_style;
 mod repl;
 mod shell;
 mod util;
+pub mod vfs;
 
 pub mod prelude;
 
@@ -35,7 +36,8 @@ pub use parse::{
 };
 pub use path_style::PathStyle;
 pub use shell::{
-    prompt_handler, Augmentor, Handler, HandlerResult, Shell, ShellConfig, ShellError, Vfs,
-    VfsLookup, HANDLER_SUCCESS,
+    prompt_handler, Augmentor, Handler, HandlerResult, Shell, ShellConfig, ShellError,
+    HANDLER_SUCCESS,
 };
 pub use util::{get_cmd_basename, get_cmd_fallback, init_tracing, make_env_ident};
+pub use vfs::{Vfs, VfsLookup};

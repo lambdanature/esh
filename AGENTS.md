@@ -74,7 +74,8 @@ two on why, if that isn't obvious.
 
 | Path | What's there |
 |---|---|
-| `src/shell.rs` | `ShellConfig` builder (shared / CLI / prompt command lists), `Shell` trait, `Vfs` trait, `ShellError`, command dispatch |
+| `src/shell.rs` | `ShellConfig` builder (shared / CLI / prompt command lists), `Shell` trait, `ShellError`, command dispatch, built-in commands |
+| `src/vfs.rs` | `Vfs` trait, its `Metadata` / `DirEntry` / `FileKind` types, path resolution |
 | `src/parse.rs` | POSIX-like line and escape parser |
 | `src/alias.rs` | Alias table and first-word expansion |
 | `src/repl.rs` | Interactive prompt: input methods (stdin, rustyline, reedline) and the read–parse–dispatch loop |

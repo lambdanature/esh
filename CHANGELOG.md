@@ -15,9 +15,11 @@
 - **`-i` / `--interactive`** start the prompt like `mytool shell` does (`mytool -p dir -i`). Combined with a command it is a usage error. esh only adds the names the program doesn't use itself, so a program's own `-i` keeps working (#35).
 - **Default handler.** New `ShellConfig::default_handler` runs a handler when the command line has no subcommand (`mytool`, `mytool -p dir`) instead of a usage error. The ready-made `esh::prompt_handler()` opens the prompt there; it calls the new `Shell::run_prompt()`, which has a default implementation (#24).
 - **Aliases.** At the prompt, `alias ll='ls -l'` makes `ll foo` run `ls -l foo`; `alias` lists them, `alias NAME` shows one and `unalias NAME` (or `unalias -a`) removes them. Programs can ship aliases with `ShellConfig::alias`; these also work as the first argument on the command line. Only the first word is expanded, and an alias is never expanded inside its own expansion, so `ls='ls -F'` works and aliases can't loop. Quoting any part of a command name (`'ls'`, `l's'`) runs the command itself instead of the alias (#34).
+- **VFS commands and a usable `Vfs` interface.** Shells with a VFS now have `ls` and `cat`, and `cd` at the prompt; `..` never goes above the VFS root. The `Vfs` trait gets `metadata`, `read_dir`, `open` and `parent`, each with a default, and a new `esh::vfs` module holds `Metadata`, `DirEntry`, `FileKind` and `resolve()`. Your own commands reach the VFS through the new `Shell::with_vfs`, `cwd`, `set_cwd` and `resolve_path`. The reference binary's `DirVfs` refuses links that lead outside its folder. See `docs/ADR-001-vfs-interface.md` (#5).
 
 ### Changes
 
+- **Breaking: `Vfs::cwd()` is gone.** The shell now keeps the current folder; read it with `Shell::cwd()`. Remove `cwd` from your `Vfs` implementations. `Vfs` and `VfsLookup` now live in `esh::vfs` and are still exported at the crate root (#5).
 - **Fewer dependencies.** esh no longer depends on `tracing-panic`; it logs panics with its own hook, as before. It also turns off `tracing`'s default features, so `tracing-attributes` is no longer built. That let `clap` move to 4.6.10 and `thiserror` to 2.0.21 (#57).
 - **Minimum supported Rust version is now 1.95.0** (needed by the optional `reedline` line editor).
 - Built-in commands now have help texts.

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{
     error::ErrorKind, Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, Parser, Subcommand,
@@ -6,10 +6,11 @@ use clap::{
 use thiserror::Error;
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread::ThreadId;
 
 use tracing::info;
 
@@ -18,6 +19,7 @@ use crate::parse::CommandLine;
 use crate::parse::Quoting;
 use crate::path_style::PathStyle;
 use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
+use crate::vfs::{self, FileKind, Vfs, VfsLookup};
 
 /// Errors returned by shell operations.
 #[derive(Error, Debug)]
@@ -106,6 +108,67 @@ pub trait Shell {
         )))
     }
 
+    /// Run `f` with the shell's [`Vfs`].
+    ///
+    /// The VFS is locked while `f` runs: other threads wait, and calling
+    /// `with_vfs` again from inside `f` is an error rather than a
+    /// deadlock. Resolve paths with [`resolve_path`](Self::resolve_path)
+    /// before calling this, or with [`vfs::resolve`] inside `f`.
+    ///
+    /// # Errors
+    ///
+    /// The shell has no VFS, the VFS is already in use by this thread, or
+    /// `f` fails. The default implementation is for shells without a VFS.
+    fn with_vfs(
+        &self,
+        f: &mut dyn FnMut(&dyn Vfs) -> Result<(), ShellError>,
+    ) -> Result<(), ShellError> {
+        let _ = f;
+        Err(no_vfs(self.name()))
+    }
+
+    /// The current VFS folder, a full VFS path. It is `/` when the VFS
+    /// is opened.
+    ///
+    /// # Errors
+    ///
+    /// The shell has no VFS. The default implementation is for shells
+    /// without a VFS.
+    fn cwd(&self) -> Result<PathBuf, ShellError> {
+        Err(no_vfs(self.name()))
+    }
+
+    /// Make `path`, a full VFS path (see [`resolve_path`](Self::resolve_path)),
+    /// the current folder.
+    ///
+    /// # Errors
+    ///
+    /// The shell has no VFS, `path` isn't a full VFS path, or it isn't a
+    /// folder. The default implementation is for shells without a VFS.
+    fn set_cwd(&self, path: &Path) -> Result<(), ShellError> {
+        let _ = path;
+        Err(no_vfs(self.name()))
+    }
+
+    /// Turn what a user typed into a full VFS path, starting at the
+    /// current folder and in the shell's [`path_style`](Self::path_style).
+    /// See [`vfs::resolve`]. This uses the VFS, so don't call it inside
+    /// [`with_vfs`](Self::with_vfs).
+    ///
+    /// # Errors
+    ///
+    /// The shell has no VFS, or [`vfs::resolve`] fails.
+    fn resolve_path(&self, input: &str) -> Result<PathBuf, ShellError> {
+        let cwd = self.cwd()?;
+        let style = self.path_style();
+        let mut out = None;
+        self.with_vfs(&mut |fs| {
+            out = Some(vfs::resolve(fs, &cwd, style, input)?);
+            Ok(())
+        })?;
+        out.ok_or_else(|| ShellError::Internal("VFS path not resolved".into()))
+    }
+
     /// Like [`run`](Self::run), for `main()`: on error, prints
     /// `<name>: <error>` to stderr and returns exit code 1.
     ///
@@ -123,6 +186,11 @@ pub trait Shell {
     fn run_args_main(&self, args: &[OsString]) -> ExitCode {
         report(self.name(), self.run_args(args))
     }
+}
+
+/// The error for VFS methods on a shell without a VFS.
+fn no_vfs(name: &str) -> ShellError {
+    ShellError::Internal(format!("{name} has no VFS"))
 }
 
 /// The one-line message for `err`: `<name>: <error>`. A [`ShellError::Fatal`]
@@ -159,19 +227,6 @@ pub const HANDLER_SUCCESS: HandlerResult = Ok(ExitCode::SUCCESS);
 /// control to the next handler, or another [`ShellError`] to abort.
 pub type Handler = Arc<HandlerFn>;
 
-/// Backend-agnostic VFS interface for the shell.
-///
-/// Implement this trait to plug in any filesystem backend.
-pub trait Vfs: Send {
-    /// Return the current working directory of this filesystem.
-    fn cwd(&self) -> &Path;
-}
-
-type VfsLookupFn = dyn Fn(&ArgMatches) -> Result<Box<dyn Vfs>, ShellError> + Send + Sync;
-
-/// A shared closure that creates a [`Vfs`] from the parsed command-line arguments.
-pub type VfsLookup = Arc<VfsLookupFn>;
-
 #[derive(Default, Clone)]
 struct CommandGroup {
     args: Vec<Augmentor>,
@@ -188,6 +243,10 @@ struct BasicShell {
     shell_group: CommandGroup,
     vfs_lookup: Option<VfsLookup>,
     vfs: Mutex<Option<Box<dyn Vfs>>>,
+    /// The thread inside `with_vfs`, if any, to refuse nested calls.
+    vfs_owner: Mutex<Option<ThreadId>>,
+    /// The current VFS folder; `/` each time the VFS is opened.
+    cwd: Mutex<PathBuf>,
     /// Set from `--path-style` on each run; true for [`PathStyle::Windows`].
     windows_paths: AtomicBool,
     init_tracing: bool,
@@ -424,27 +483,129 @@ struct VfsCliArgs {
 
 #[derive(Subcommand)]
 enum VfsSharedCommands {
-    /// Print the current directory
+    /// Print the current folder
     Pwd,
+    /// List a folder (the current one by default); folders end in a separator
+    Ls(LsArgs),
+    /// Print the contents of files
+    Cat(CatArgs),
+}
+
+#[derive(Args)]
+struct LsArgs {
+    /// The folder or file to list
+    #[arg(value_name = "PATH")]
+    path: Option<String>,
+}
+
+#[derive(Args)]
+struct CatArgs {
+    /// The files to print, in order
+    #[arg(value_name = "PATH", required = true)]
+    paths: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum VfsShellCommands {
+    /// Change the current folder (to the top without a path)
+    Cd(CdArgs),
+}
+
+#[derive(Args)]
+struct CdArgs {
+    /// The folder to change to
+    #[arg(value_name = "PATH")]
+    path: Option<String>,
 }
 
 fn handle_vfs_shared_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match VfsSharedCommands::from_arg_matches(matches) {
-        Ok(VfsSharedCommands::Pwd) => {
-            let vfs_guard = sh
-                .vfs
-                .lock()
-                .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))?;
-            (*vfs_guard).as_ref().map_or_else(
-                || Err(ShellError::Internal("no current cwd".into())),
-                |fs| {
-                    println!("{}", sh.path_style().display(fs.cwd()));
-                    HANDLER_SUCCESS
-                },
-            )
-        }
+        Ok(VfsSharedCommands::Pwd) => vfs_pwd(sh),
+        Ok(VfsSharedCommands::Ls(args)) => vfs_ls(sh, args.path.as_deref()),
+        Ok(VfsSharedCommands::Cat(args)) => vfs_cat(sh, &args.paths),
         Err(_) => Err(ShellError::CommandNotFound),
     }
+}
+
+fn handle_vfs_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
+    match VfsShellCommands::from_arg_matches(matches) {
+        Ok(VfsShellCommands::Cd(args)) => vfs_cd(sh, args.path.as_deref()),
+        Err(_) => Err(ShellError::CommandNotFound),
+    }
+}
+
+// The VFS commands use only the public [`Shell`] methods, so a program's
+// own commands can do everything they do.
+
+/// Put the path, as the user sees it, in front of an I/O error.
+fn at_path(err: ShellError, style: PathStyle, path: &Path) -> ShellError {
+    match err {
+        ShellError::Io(e) => ShellError::Io(io::Error::new(
+            e.kind(),
+            format!("{}: {e}", style.display(path)),
+        )),
+        other => other,
+    }
+}
+
+fn vfs_pwd(sh: &dyn Shell) -> HandlerResult {
+    let cwd = sh.cwd()?;
+    writeln!(io::stdout().lock(), "{}", sh.path_style().display(&cwd))?;
+    HANDLER_SUCCESS
+}
+
+fn vfs_cd(sh: &dyn Shell, input: Option<&str>) -> HandlerResult {
+    let path = sh.resolve_path(input.unwrap_or("/"))?;
+    sh.set_cwd(&path)?;
+    HANDLER_SUCCESS
+}
+
+fn vfs_ls(sh: &dyn Shell, input: Option<&str>) -> HandlerResult {
+    let input = input.unwrap_or("");
+    let path = sh.resolve_path(input)?;
+    let style = sh.path_style();
+    let mut lines = Vec::new();
+    sh.with_vfs(&mut |fs| {
+        if !fs.metadata(&path)?.is_dir() {
+            lines.push(input.to_string());
+            return Ok(());
+        }
+        let mut entries = fs.read_dir(&path)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        lines = entries
+            .iter()
+            .map(|e| {
+                let mut name = e.name.to_string_lossy().into_owned();
+                if e.kind == FileKind::Dir {
+                    name.push(style.separator());
+                }
+                name
+            })
+            .collect();
+        Ok(())
+    })
+    .map_err(|e| at_path(e, style, &path))?;
+    let mut out = io::stdout().lock();
+    for line in lines {
+        writeln!(out, "{line}")?;
+    }
+    HANDLER_SUCCESS
+}
+
+fn vfs_cat(sh: &dyn Shell, inputs: &[String]) -> HandlerResult {
+    let style = sh.path_style();
+    for input in inputs {
+        let path = sh.resolve_path(input)?;
+        sh.with_vfs(&mut |fs| {
+            let mut file = fs.open(&path)?;
+            let mut out = io::stdout().lock();
+            io::copy(&mut file, &mut out)?;
+            out.flush()?;
+            Ok(())
+        })
+        .map_err(|e| at_path(e, style, &path))?;
+    }
+    HANDLER_SUCCESS
 }
 
 impl BasicShell {
@@ -494,6 +655,8 @@ impl BasicShell {
                 add_sh!(weak => {
                     CMDS VfsSharedCommands         [ shared_group            ],
                     HNDS handle_vfs_shared_command [ shared_group            ],
+                    CMDS VfsShellCommands          [ shell_group             ],
+                    HNDS handle_vfs_shell_command  [ shell_group             ],
                     ARGS VfsCliArgs                [              cli_group ],
                 });
             }
@@ -507,6 +670,8 @@ impl BasicShell {
                 shell_group,
                 vfs_lookup,
                 vfs: Mutex::new(None),
+                vfs_owner: Mutex::new(None),
+                cwd: Mutex::new(PathBuf::from("/")),
                 windows_paths: AtomicBool::new(PathStyle::native() == PathStyle::Windows),
                 init_tracing,
                 quoting,
@@ -517,6 +682,18 @@ impl BasicShell {
                 default_handler,
             }
         })
+    }
+
+    fn lock_cwd(&self) -> Result<MutexGuard<'_, PathBuf>, ShellError> {
+        self.cwd
+            .lock()
+            .map_err(|e| ShellError::Internal(format!("cwd mutex poisoned: {e}")))
+    }
+
+    fn lock_vfs_owner(&self) -> Result<MutexGuard<'_, Option<ThreadId>>, ShellError> {
+        self.vfs_owner
+            .lock()
+            .map_err(|e| ShellError::Internal(format!("vfs owner mutex poisoned: {e}")))
     }
 
     /// The command-line `Command`: shared plus CLI-only args and subcommands.
@@ -799,6 +976,56 @@ impl Shell for BasicShell {
         self.quoting
     }
 
+    fn with_vfs(
+        &self,
+        f: &mut dyn FnMut(&dyn Vfs) -> Result<(), ShellError>,
+    ) -> Result<(), ShellError> {
+        let me = std::thread::current().id();
+        if *self.lock_vfs_owner()? == Some(me) {
+            return Err(ShellError::Internal(
+                "the VFS is already in use: with_vfs was called inside with_vfs".into(),
+            ));
+        }
+        let guard = self
+            .vfs
+            .lock()
+            .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))?;
+        let fs = guard.as_deref().ok_or_else(|| no_vfs(&self.name))?;
+        *self.lock_vfs_owner()? = Some(me);
+        let result = f(fs);
+        *self.lock_vfs_owner()? = None;
+        drop(guard);
+        result
+    }
+
+    fn cwd(&self) -> Result<PathBuf, ShellError> {
+        if self.vfs_lookup.is_none() {
+            return Err(no_vfs(&self.name));
+        }
+        Ok(self.lock_cwd()?.clone())
+    }
+
+    fn set_cwd(&self, path: &Path) -> Result<(), ShellError> {
+        if self.vfs_lookup.is_none() {
+            return Err(no_vfs(&self.name));
+        }
+        vfs::check_clean(path, "set_cwd")?;
+        let style = self.path_style();
+        self.with_vfs(&mut |fs| {
+            if fs.metadata(path)?.is_dir() {
+                Ok(())
+            } else {
+                Err(ShellError::Io(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "not a folder",
+                )))
+            }
+        })
+        .map_err(|e| at_path(e, style, path))?;
+        *self.lock_cwd()? = path.to_path_buf();
+        Ok(())
+    }
+
     fn run_prompt(&self) -> HandlerResult {
         let explicit = self
             .line_editor_from_env()
@@ -895,6 +1122,7 @@ impl Shell for BasicShell {
                 .vfs
                 .lock()
                 .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))? = Some(vfs);
+            *self.lock_cwd()? = PathBuf::from("/");
         }
 
         match action {
@@ -1101,7 +1329,6 @@ mod tests {
     use super::*;
     use crate::die;
     use crate::repl::StdinSource;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn config(name: &str) -> ShellConfig {
@@ -1168,11 +1395,7 @@ mod tests {
     #[test]
     fn config_with_vfs_lookup() {
         struct TestFs;
-        impl Vfs for TestFs {
-            fn cwd(&self) -> &Path {
-                Path::new("/tmp")
-            }
-        }
+        impl Vfs for TestFs {}
 
         let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs)));
         let sh = config("vfssh").vfs_lookup(lookup).build();
@@ -1377,14 +1600,10 @@ mod tests {
 
     #[test]
     fn builtin_pwd_with_vfs_succeeds() {
-        struct TestFs(PathBuf);
-        impl Vfs for TestFs {
-            fn cwd(&self) -> &Path {
-                &self.0
-            }
-        }
+        struct TestFs;
+        impl Vfs for TestFs {}
 
-        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs(PathBuf::from("/test/dir")))));
+        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs)));
         let sh = config("test-pwd").vfs_lookup(lookup).build();
         let result = sh.run_args(&[os("test-pwd"), os("pwd")]);
         assert!(result.is_ok());
@@ -2087,13 +2306,9 @@ mod tests {
     }
 
     fn vfs_shell(name: &str) -> Arc<dyn Shell> {
-        struct RootFs(PathBuf);
-        impl Vfs for RootFs {
-            fn cwd(&self) -> &Path {
-                &self.0
-            }
-        }
-        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(RootFs(PathBuf::from("/a/b")))));
+        struct RootFs;
+        impl Vfs for RootFs {}
+        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(RootFs)));
         config(name).vfs_lookup(lookup).build()
     }
 
@@ -2134,37 +2349,181 @@ mod tests {
         assert_eq!(code, ExitCode::from(2));
     }
 
-    #[test]
-    fn vfs_cwd_is_accessible_from_handler() {
-        static CWD_MATCHED: AtomicUsize = AtomicUsize::new(0);
-
-        struct TestFs;
-        impl Vfs for TestFs {
-            fn cwd(&self) -> &Path {
-                Path::new("/my/cwd")
+    /// An in-memory VFS: the folders `/` and `/d`, and the file `/d/f` with `hi`.
+    struct MemFs;
+    impl Vfs for MemFs {
+        fn metadata(&self, path: &Path) -> Result<vfs::Metadata, ShellError> {
+            if path == Path::new("/") || path == Path::new("/d") {
+                Ok(vfs::Metadata::new(FileKind::Dir))
+            } else if path == Path::new("/d/f") {
+                Ok(vfs::Metadata::new(FileKind::File).with_len(2))
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound).into())
             }
         }
 
-        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs)));
-        let sh = config("vfscwd").vfs_lookup(lookup).build();
+        fn open(&self, path: &Path) -> Result<Box<dyn io::Read + '_>, ShellError> {
+            if path == Path::new("/d/f") {
+                Ok(Box::new(&b"hi"[..]))
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound).into())
+            }
+        }
+    }
 
-        let result = sh.run_args(&[os("vfscwd"), os("pwd")]);
-        assert!(result.is_ok());
+    fn mem_config(name: &str) -> ShellConfig {
+        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(MemFs)));
+        config(name).no_init_tracing().vfs_lookup(lookup)
+    }
 
-        // pwd prints to stdout — since we got Ok, the vfs was accessed
-        // successfully. Also verify via a custom handler that reads it.
-        let lookup2: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs)));
-        let handler: Handler = Arc::new(|_, _| {
-            CWD_MATCHED.fetch_add(1, Ordering::SeqCst);
+    /// A shell over [`MemFs`] that has run once, so its VFS is open.
+    fn mem_shell(name: &str) -> Arc<dyn Shell> {
+        let sh = mem_config(name).build();
+        let _ = sh
+            .run_args(&[os(name), os("version")])
+            .expect("should work");
+        sh
+    }
+
+    #[test]
+    fn handlers_read_the_vfs() {
+        use std::io::Read;
+        static READ: Mutex<String> = Mutex::new(String::new());
+        let handler: Handler = Arc::new(|sh: &dyn Shell, _: &ArgMatches| {
+            let path = sh.resolve_path("d/./f")?;
+            sh.with_vfs(&mut |fs| {
+                let mut text = String::new();
+                fs.open(&path)?.read_to_string(&mut text)?;
+                *READ.lock().expect("should work") = text;
+                Ok(())
+            })?;
             HANDLER_SUCCESS
         });
-        let sh2 = config("vfscwd2")
-            .vfs_lookup(lookup2)
-            .cli_handler(handler)
-            .build();
-        let result2 = sh2.run_args(&[os("vfscwd2"), os("version")]);
-        assert!(result2.is_ok());
-        assert!(CWD_MATCHED.load(Ordering::SeqCst) >= 1);
+        let sh = mem_config("vfsread").cli_handler(handler).build();
+        assert!(sh.run_args(&[os("vfsread"), os("version")]).is_ok());
+        assert_eq!(*READ.lock().expect("should work"), "hi");
+    }
+
+    #[test]
+    fn nested_with_vfs_is_an_error() {
+        let sh = mem_shell("vfsnested");
+        let mut inner = None;
+        sh.with_vfs(&mut |_| {
+            inner = Some(sh.with_vfs(&mut |_| Ok(())));
+            Ok(())
+        })
+        .expect("should work");
+        let err = inner.expect("inner call ran").expect_err("should fail");
+        assert!(err.to_string().contains("already in use"), "{err}");
+        // Free again afterwards.
+        assert!(sh.with_vfs(&mut |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn with_vfs_errors_are_passed_on() {
+        let sh = mem_shell("vfsfail-inner");
+        let err = sh
+            .with_vfs(&mut |_| Err(ShellError::Internal("inner".into())))
+            .expect_err("should fail");
+        assert!(err.to_string().contains("inner"), "{err}");
+        assert!(sh.with_vfs(&mut |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn with_vfs_waits_for_other_threads() {
+        let sh = build_basic_shell(mem_config("vfsthreads"));
+        let _ = sh
+            .run_args(&[os("vfsthreads"), os("version")])
+            .expect("should work");
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8).map(|_| s.spawn(|| sh.resolve_path("d/f"))).collect();
+            for h in handles {
+                assert_eq!(
+                    h.join().expect("thread panicked").expect("should work"),
+                    Path::new("/d/f")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn set_cwd_changes_where_paths_start() {
+        let sh = mem_shell("vfscd");
+        assert_eq!(sh.cwd().expect("should work"), Path::new("/"));
+        sh.set_cwd(&sh.resolve_path("d").expect("should work"))
+            .expect("should work");
+        assert_eq!(sh.cwd().expect("should work"), Path::new("/d"));
+        assert_eq!(
+            sh.resolve_path("f").expect("should work"),
+            Path::new("/d/f")
+        );
+        assert_eq!(sh.resolve_path("..").expect("should work"), Path::new("/"));
+        assert_eq!(sh.resolve_path("/").expect("should work"), Path::new("/"));
+    }
+
+    #[test]
+    fn set_cwd_refuses_files_missing_and_partial_paths() {
+        let sh = mem_shell("vfscd-bad");
+        sh.set_cwd(Path::new("/d")).expect("should work");
+        for bad in ["/d/f", "/nope", "d", "/d/.."] {
+            assert!(sh.set_cwd(Path::new(bad)).is_err(), "{bad}");
+        }
+        let err = sh.set_cwd(Path::new("/d/f")).expect_err("should fail");
+        assert!(err.to_string().contains("not a folder"), "{err}");
+        assert_eq!(sh.cwd().expect("should work"), Path::new("/d"));
+    }
+
+    #[test]
+    fn each_run_starts_at_the_top() {
+        let sh = mem_shell("vfsreset");
+        sh.set_cwd(Path::new("/d")).expect("should work");
+        let _ = sh
+            .run_args(&[os("vfsreset"), os("version")])
+            .expect("should work");
+        assert_eq!(sh.cwd().expect("should work"), Path::new("/"));
+    }
+
+    #[test]
+    fn vfs_methods_need_a_vfs() {
+        let plain = config("novfs").build();
+        let opened_later = mem_config("notyet").build();
+        assert!(plain.cwd().is_err());
+        assert!(plain.set_cwd(Path::new("/")).is_err());
+        assert!(plain.resolve_path("x").is_err());
+        for sh in [&plain, &opened_later] {
+            let err = sh.with_vfs(&mut |_| Ok(())).expect_err("should fail");
+            assert!(err.to_string().contains("has no VFS"), "{err}");
+        }
+    }
+
+    #[test]
+    fn vfs_methods_default_to_errors() {
+        let sh = FakeShell {
+            prompts: AtomicUsize::new(0),
+        };
+        assert!(sh.with_vfs(&mut |_| Ok(())).is_err());
+        assert!(sh.cwd().is_err());
+        assert!(sh.set_cwd(Path::new("/")).is_err());
+        let err = sh.resolve_path("x").expect_err("should fail");
+        assert!(err.to_string().contains("fake has no VFS"), "{err}");
+    }
+
+    #[test]
+    fn builtin_cat_and_ls_use_the_vfs() {
+        let sh = mem_shell("vfscmds");
+        let run = |args: &[&str]| {
+            let mut all = vec![os("vfscmds")];
+            all.extend(args.iter().map(|a| os(a)));
+            sh.run_args(&all)
+        };
+        assert!(run(&["cat", "/d/f"]).is_ok());
+        let err = run(&["cat", "/d/nope"]).expect_err("should fail");
+        assert!(matches!(&err, ShellError::Io(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(err.to_string().contains("nope"), "{err}");
+        // A file is listed by its name; MemFs can't list folders.
+        assert!(run(&["ls", "/d/f"]).is_ok());
+        let err = run(&["ls"]).expect_err("should fail");
+        assert!(matches!(&err, ShellError::Io(e) if e.kind() == io::ErrorKind::Unsupported));
     }
 
     // -- Verbose / quiet flags ---------------------------------------------
@@ -2233,14 +2592,10 @@ mod tests {
 
     #[test]
     fn concurrent_vfs_access_from_multiple_threads() {
-        struct TestFs(PathBuf);
-        impl Vfs for TestFs {
-            fn cwd(&self) -> &Path {
-                &self.0
-            }
-        }
+        struct TestFs;
+        impl Vfs for TestFs {}
 
-        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs(PathBuf::from("/concurrent")))));
+        let lookup: VfsLookup = Arc::new(|_| Ok(Box::new(TestFs)));
         let sh = build_basic_shell(
             config("concurrent-vfs")
                 .no_init_tracing()
