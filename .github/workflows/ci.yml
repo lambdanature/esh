@@ -14,60 +14,11 @@ env:
 # from tool-versions, the same files `make tools` reads. Actions are pinned
 # to commit IDs, with the version in a comment (see DEVELOPING.md).
 jobs:
-  fmt:
-    name: Rustfmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - run: cargo clippy --all-targets --all-features
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - name: Read the cargo-nextest version
-        id: tools
-        shell: bash
-        run: echo "nextest=$(grep '^cargo-nextest@' tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: ${{ steps.tools.outputs.nextest }}
-      - run: cargo nextest run --all-features
-
-  audit:
-    name: Security audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - name: Read the cargo-audit version
-        id: tools
-        run: echo "audit=$(grep '^cargo-audit@' tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: ${{ steps.tools.outputs.audit }}
-      # Same tool as `make audit`; fails only on vulnerabilities, and needs
-      # no token (rustsec/audit-check needed write access to post results).
-      - run: cargo audit
-
-  # Runs the Makefile and pre-commit hook themselves on every system, so a
-  # change to them that breaks on one system shows up here (see #56). It
-  # repeats the checks of the jobs above; what it adds is the make/bash layer.
+  # One job per system runs the Makefile and pre-commit hook themselves:
+  # fmt, clippy, the MSRV checks, the tests and `cargo audit` (see
+  # .git-pre-commit-template). So CI checks exactly what a commit does, and a
+  # change to the Makefile or hook that breaks on one system shows up here
+  # (#56). When it fails, the log shows which step broke (#65).
   precommit:
     name: make precommit (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
