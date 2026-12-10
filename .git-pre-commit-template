@@ -49,5 +49,5 @@ if [ $? -ne 0 ]; then
     die "MSRV Check Failed! Please fix compatibility issues before committing."
 fi
 
-warn "✅ All checks passed. Committing..."
+warn "✅ All checks passed."
 exit 0
