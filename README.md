@@ -26,8 +26,11 @@ crate -- it defines a `Vfs` trait that consumers implement.
   CLI arguments, subcommands, command handlers, and an optional VFS
   lookup. Calling `.build()` produces an `Arc<dyn Shell>` that can be
   `.run_main()`'d from `main()`. Built-in commands: `version` and (when a VFS is configured)
-  `pwd` everywhere, `shell` (or the `-i` / `--interactive` flag) on the command
-  line, `exit` (or `quit`), `alias` and `unalias` at the prompt.
+  `pwd`, `ls` and `cat` everywhere, `shell` (or the `-i` / `--interactive` flag) on the command
+  line, `exit` (or `quit`), `alias`, `unalias` and (with a VFS) `cd` at the prompt.
+- **`vfs`** -- The `Vfs` trait, the `Metadata`, `DirEntry` and `FileKind`
+  types it returns, and `resolve()`, which turns a typed path into a full
+  VFS path.
 - **`parse`** -- The shell parser for lines typed at the prompt, with quoting
   rules like bash/zsh (`Quoting::Posix`) or PowerShell (`Quoting::PowerShell`),
   picked by platform or with `ShellConfig::quoting`. `shell_parse_line()`
@@ -42,16 +45,17 @@ crate -- it defines a `Vfs` trait that consumers implement.
 **Key traits:**
 
 - `Shell` -- Run a shell from `env::args()` or a supplied arg iterator.
-- `Vfs` -- Backend-agnostic virtual filesystem interface (`fn cwd(&self) ->
-  &Path`). Implement this for any FS backend you like. Paths are shown in
-  the user's [path style](#path-style).
+- `Vfs` -- Backend-agnostic virtual filesystem interface: `metadata`,
+  `read_dir`, `open` and `parent`. Implement it for any backend you like
+  (see [Plugging in a VFS backend](#plugging-in-a-vfs-backend)). Paths are
+  shown in the user's [path style](#path-style).
 
 ### Binary
 
 The reference binary demonstrates how to wire up the library:
 
 1. Defines a `-p`/`--path` CLI argument that validates and canonicalizes a directory path.
-2. Implements `Vfs` over a host folder with plain `std::fs` (`DirVfs` in `src/dir_vfs.rs`). Opening it only reads; nothing is written into the folder.
+2. Implements `Vfs` over a host folder with plain `std::fs` (`DirVfs` in `src/dir_vfs.rs`). It only reads; nothing is written into the folder. Paths that lead through a link to a place outside the folder are refused.
 3. Registers a VFS lookup function that creates the `DirVfs` from the parsed path.
 4. Builds and runs the shell.
 
@@ -60,6 +64,10 @@ The reference binary demonstrates how to wire up the library:
 ```bash
 # Run a command against a directory
 esh -p /some/directory pwd
+
+# List a folder and print a file, inside the VFS
+esh -p /some/directory ls
+esh -p /some/directory cat sub/notes.txt
 
 # Print version
 esh version
@@ -214,18 +222,39 @@ Aliases defined at the prompt last until the prompt ends.
 
 ## Plugging in a VFS Backend
 
-The library's `Vfs` trait is intentionally minimal so you can bring any filesystem backend:
+Implement the `Vfs` trait for your storage. Every method has a default, so
+implement only what your backend can do; the others return an
+`io::ErrorKind::Unsupported` error:
+
+| Method | Used by | Default |
+|---|---|---|
+| `metadata(path)` | `ls`, `cd` | unsupported |
+| `read_dir(path)` | `ls` | unsupported |
+| `open(path)` | `cat` | unsupported |
+| `parent(path)` | `..` in typed paths | drop the last part; `/` has none |
+
+The shell keeps the current folder and turns what users type into full
+paths, so every path your VFS gets starts with `/` and has no `.` or `..`.
+Override `parent` when going up means something else in your backend. If
+your backend sits on real storage, refuse paths that lead through a link
+to a place outside its root.
 
 ```rust
+use std::io::Read;
 use std::path::Path;
-use esh::Vfs;
+use esh::prelude::*;
+use esh::vfs::{FileKind, Metadata};
 
 struct MyVfs { /* ... */ }
 
 impl Vfs for MyVfs {
-    fn cwd(&self) -> &Path {
-        // return current working directory within the virtual FS
-        todo!()
+    fn metadata(&self, path: &Path) -> Result<Metadata, ShellError> {
+        // look up path in your storage
+        Ok(Metadata::new(FileKind::File).with_len(42))
+    }
+
+    fn open(&self, path: &Path) -> Result<Box<dyn Read + '_>, ShellError> {
+        Ok(Box::new(&b"contents"[..]))
     }
 }
 ```
@@ -233,17 +262,40 @@ impl Vfs for MyVfs {
 Register it via `.vfs_lookup()` on `ShellConfig`:
 
 ```rust
-fn create_my_vfs(matches: &ArgMatches) -> Option<Box<dyn Vfs>> {
-    let path = matches.get_one::<PathBuf>("my_path")?;
-    Some(Box::new(MyVfs::new(path)))
+fn create_my_vfs(matches: &ArgMatches) -> Result<Box<dyn Vfs>, ShellError> {
+    let path = matches
+        .get_one::<PathBuf>("my_path")
+        .ok_or_else(|| ShellError::Internal("missing my_path".into()))?;
+    Ok(Box::new(MyVfs::new(path)))
 }
 
 let cfg = shell_config!()
     .vfs_lookup(Arc::new(create_my_vfs));
 ```
 
-When a VFS is configured, the shell automatically enables the vfs-aware command,
-e.g. `pwd`.
+When a VFS is configured, the shell adds `pwd`, `ls` and `cat`, and `cd` at
+the prompt. The current folder starts at `/` each time the shell runs.
+
+Your own commands use the VFS the same way the built-ins do, through
+`Shell`:
+
+```rust
+let handler: Handler = Arc::new(|sh: &dyn Shell, _: &ArgMatches| {
+    let path = sh.resolve_path("notes.txt")?; // relative to the current folder
+    sh.with_vfs(&mut |fs| {
+        let mut text = String::new();
+        fs.open(&path)?.read_to_string(&mut text)?;
+        println!("{}", text.len());
+        Ok(())
+    })?;
+    HANDLER_SUCCESS
+});
+```
+
+`with_vfs` locks the VFS while your closure runs; call `resolve_path` before
+it, or `esh::vfs::resolve` inside it. `cwd()` and `set_cwd()` read and change
+the current folder. The design is recorded in
+[ADR-001](docs/ADR-001-vfs-interface.md).
 
 ## Platforms
 
