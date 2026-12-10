@@ -646,3 +646,84 @@ fn non_unicode_argument_is_an_error_not_a_panic() {
         .code(2)
         .stderr(predicate::str::contains("panicked").not());
 }
+
+#[test]
+fn interactive_flag_starts_the_prompt() {
+    for flag in ["-i", "--interactive"] {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        esh()
+            .args(["-p", dir.path().to_str().unwrap(), flag])
+            .write_stdin("version\n")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
+fn interactive_flag_fails_script_like_shell() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "-i"])
+        .write_stdin("nope\nversion\n")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("nope"));
+}
+
+#[test]
+fn interactive_flag_reads_piped_input_with_stdin_reader() {
+    // As with `shell`, piped input ignores the editor variable and is bounded.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "-i"])
+        .env("ESH_LINE_EDITOR", "rustyline")
+        .write_stdin(b"\xff\nversion\n".to_vec())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .stderr(predicate::str::contains("not valid UTF-8"));
+}
+
+#[test]
+fn interactive_flag_with_subcommand_is_a_usage_error() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "-i", "version"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("subcommand"));
+}
+
+#[test]
+fn interactive_flag_bad_line_editor_env_var_fails() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "-i"])
+        .env("ESH_LINE_EDITOR", "nope")
+        .write_stdin("version\n")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("ESH_LINE_EDITOR"));
+}
+
+#[test]
+fn options_without_subcommand_fail_with_usage() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("requires a subcommand"));
+}
+
+#[test]
+fn help_lists_interactive_flag() {
+    esh()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("-i, --interactive"));
+}
