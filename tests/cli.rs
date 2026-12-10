@@ -589,11 +589,11 @@ fn prompt_powershell_backtick_and_doubled_quotes() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()
         .args(["-p", dir.path().to_str().unwrap(), "shell"])
-        .write_stdin("alias t=\"a`tb\" s='say ''hi''' d=\"say \"\"hi\"\"\"\nalias\n")
+        .write_stdin("alias t=\"a`tb\" s='say ''hi''' n=\"say \"\"hi\"\"\"\nalias\n")
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "alias d='say \"hi\"'\nalias s='say ''hi'''\nalias t='a\tb'\n",
+            "alias n='say \"hi\"'\nalias s='say ''hi'''\nalias t='a\tb'\n",
         ));
 }
 
