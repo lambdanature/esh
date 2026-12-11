@@ -45,6 +45,7 @@ per Rust release (every six weeks) or when a tool has a fix you need:
 
 ## Release Checklist
 - [ ] `cargo upgrade --verbose` and manually upgrade any semver incompatible dependencies
+- [ ] Check the `Cargo.lock` diff: `cargo upgrade` also updates the lock file and can bring in a second `windows-sys` (see #64). If it does, `git checkout Cargo.lock` and let `cargo build` lock only what changed
 - [ ] `cargo fix --allow-staged`
 - [ ] `cargo clippy`, if sensible then `cargo clippy --fix --lib -p esh`
 - [ ] `make coverage`, and bring test coverage up to level
@@ -52,5 +53,7 @@ per Rust release (every six weeks) or when a tool has a fix you need:
 - [ ] `make precommit`
 - [ ] Change version in Cargo.toml and esh-version/Cargo.toml to release version (remove `-dev`), also in esh's `esh-version` dependency
 - [ ] Tag and release on github.com
-- [ ] `cargo publish -p esh-version` first (esh depends on it), then `cargo publish --dry-run -p esh` and `cargo publish -p esh`
+- [ ] `cargo package -p esh --list` ships only what the `include` list in `Cargo.toml` names
+- [ ] `cargo publish --dry-run --workspace` checks both crates together, before `esh-version` is on crates.io
+- [ ] `cargo publish -p esh-version` first (esh depends on it), then `cargo publish -p esh`
 - [ ] Change both versions (and the dependency) to the next -dev version
