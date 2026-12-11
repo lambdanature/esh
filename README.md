@@ -155,7 +155,7 @@ from, like `cargo --version`: `mytool 1.2.3 (3acc79c0c 2026-11-05)`, with
 `-dirty` when tracked files have uncommitted changes. A program installed from
 crates.io shows only the hash, and a build outside git shows only `1.2.3`.
 This comes from the `git-version` Cargo feature (on by default) and the
-[esh-version](esh-version) crate; turn the feature off for the plain version.
+[esh-version](https://crates.io/crates/esh-version) crate; turn the feature off for the plain version.
 
 Each builder method comes in three flavours, by where the command is available:
 

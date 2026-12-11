@@ -1,5 +1,9 @@
 # Releases
 
+## 0.2.1 - 2026-12-11
+
+- **`esh-version` has a README**, so its crates.io page explains what the crate does. Both crates now list a crates.io category. No code changes (#80).
+
 ## 0.2.0 - 2026-12-11
 
 ### Features
