@@ -1,12 +1,13 @@
 [package]
 name = "esh-version"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
 description = "Version strings with the git commit hash, dirty state and commit date, for esh shells."
 repository = "https://github.com/lambdanature/esh"
 keywords = ["version", "git", "cli"]
+categories = ["development-tools::build-utils"]
 
 [lib]
 proc-macro = true
