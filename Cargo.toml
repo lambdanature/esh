@@ -17,7 +17,8 @@ name = "esh"
 path = "src/main.rs"
 
 [features]
-default = ["rustyline", "local-time"]
+default = ["rustyline", "local-time", "git-version"]
+git-version = ["dep:esh-version"]
 local-time = ["dep:jiff"]
 tracing-log = ["dep:tracing-log", "tracing-subscriber/tracing-log"]
 rustyline = ["dep:rustyline"]
@@ -27,6 +28,7 @@ reedline = ["dep:reedline"]
 anstream = "1.0.1"
 anstyle = "1.0.15"
 clap = { version = "4.5.58", features = ["derive", "env", "string"] }
+esh-version = { version = "0.1.2-dev", path = "esh-version", optional = true }
 jiff = { version = "1.1.1", optional = true }
 os_str_bytes = { version = "7.1.1", default-features = false }
 reedline = { version = "0.53", optional = true }
@@ -48,7 +50,15 @@ assert_cmd = "2.1.2"
 predicates = "3.1.4"
 tempfile = "3.25.0"
 
-[lints.clippy]
+[lints]
+workspace = true
+
+[workspace]
+members = ["esh-version"]
+# Plain cargo commands (and so the Makefile and the pre-commit hook) cover both crates.
+default-members = [".", "esh-version"]
+
+[workspace.lints.clippy]
 all = "deny"
 pedantic = "deny"
 nursery = "deny"

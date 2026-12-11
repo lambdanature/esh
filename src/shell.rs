@@ -652,7 +652,10 @@ impl BasicShell {
         let cmd = Command::new(self.name.clone())
             .subcommand_required(true)
             .arg_required_else_help(true);
-        let cmd = Self::augment(cmd, &[&self.shared_group, &self.cli_group]);
+        // Set after the program's own args, so `--version` matches the `version` command
+        // even when the program's `#[command(version)]` set the plain Cargo version.
+        let cmd = Self::augment(cmd, &[&self.shared_group, &self.cli_group])
+            .version(self.version.clone());
 
         // `shell --line-editor`: only the compiled-in methods, also read from
         // <NAME>_LINE_EDITOR; hidden when stdin is the only choice.
@@ -1105,18 +1108,45 @@ pub struct ShellConfig {
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
 ///
+/// With the `git-version` feature (on by default) the version names the commit the program
+/// was built from: `1.2.3 (3acc79c0c 2026-11-05)`.
+///
 /// - `shell_config!()` — derives the shell name from the running binary.
 /// - `shell_config!("name")` — uses the given name explicitly.
 #[macro_export]
 macro_rules! shell_config {
     ($name:expr) => {{
-        ShellConfig::new($name, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        ShellConfig::new($name, env!("CARGO_PKG_NAME"), $crate::__esh_pkg_version!())
     }};
 
     () => {{
         let name = esh::get_cmd_basename(env!("CARGO_BIN_NAME"));
-        esh::ShellConfig::new(name, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        esh::ShellConfig::new(name, env!("CARGO_PKG_NAME"), $crate::__esh_pkg_version!())
     }};
+}
+
+// The program's version, for `shell_config!`. The feature check has to sit on the
+// definition: `shell_config!` expands in the program's crate, where `cfg!(feature = ..)`
+// would test the program's features instead of esh's.
+
+/// The program's version with its git commit (`git-version` feature).
+#[cfg(feature = "git-version")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __esh_pkg_version {
+    () => {
+        $crate::esh_version::git_version!()
+    };
+}
+
+/// The program's version from Cargo (`git-version` feature off).
+#[cfg(not(feature = "git-version"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __esh_pkg_version {
+    () => {
+        env!("CARGO_PKG_VERSION")
+    };
 }
 
 impl ShellConfig {

@@ -150,6 +150,13 @@ fn main() -> ExitCode {
 `run_main()` prints an error as one line, `mytool: <message>`, and exits
 with 1. Use `run()` instead to handle the `Result` yourself.
 
+`mytool version` and `mytool --version` name the commit the program was built
+from, like `cargo --version`: `mytool 1.2.3 (3acc79c0c 2026-11-05)`, with
+`-dirty` when tracked files have uncommitted changes. A program installed from
+crates.io shows only the hash, and a build outside git shows only `1.2.3`.
+This comes from the `git-version` Cargo feature (on by default) and the
+[esh-version](esh-version) crate; turn the feature off for the plain version.
+
 Each builder method comes in three flavours, by where the command is available:
 
 | Methods | Command line (`mytool cmd`) | Prompt (`mytool shell`) |
