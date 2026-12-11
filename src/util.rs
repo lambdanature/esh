@@ -2,13 +2,21 @@
 // TODO: Enrich log!() output with env!("CARGO_PKG_NAME") / env!("CARGO_PKG_VERSION") /
 //       file!() / line!() / column!()
 
+use anstyle::{AnsiColor, Style};
+use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{
     filter::{Directive, EnvFilter, LevelFilter},
+    fmt::{
+        format::Writer,
+        time::{FormatTime, SystemTime},
+        FmtContext, FormatEvent, FormatFields,
+    },
     prelude::*,
-    registry::Registry,
+    registry::{LookupSpan, Registry},
 };
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::fmt;
 use std::path::Path;
 
 use crate::ShellError;
@@ -189,9 +197,73 @@ fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
     );
 }
 
+/// The style of the time, the target and other details of a log line.
+const DIM: Style = Style::new().dimmed();
+
+/// The style of a log level's name.
+const fn level_style(level: Level) -> Style {
+    let color = match level {
+        Level::ERROR => AnsiColor::Red,
+        Level::WARN => AnsiColor::Yellow,
+        Level::INFO => AnsiColor::Green,
+        Level::DEBUG => AnsiColor::Blue,
+        Level::TRACE => AnsiColor::Magenta,
+    };
+    color.on_default()
+}
+
+/// One log line: time, level, span names, target and fields, like
+/// `tracing-subscriber`'s compact format.
+///
+/// It always writes colors; the writer (`anstream`) removes them when
+/// stderr isn't a terminal or `NO_COLOR` is set. This replaces
+/// `tracing-subscriber`'s own colors, which need `nu-ansi-term` (#74).
+struct LogFormat;
+
+impl<S, N> FormatEvent<S, N> for LogFormat
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        // Events bridged from the `log` crate carry their real target here.
+        #[cfg(feature = "tracing-log")]
+        let normalized = tracing_log::NormalizeEvent::normalized_metadata(event);
+        #[cfg(feature = "tracing-log")]
+        let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
+        #[cfg(not(feature = "tracing-log"))]
+        let meta = event.metadata();
+
+        write!(writer, "{DIM}")?;
+        SystemTime.format_time(&mut writer)?;
+        write!(writer, "{DIM:#} ")?;
+
+        let level = *meta.level();
+        let style = level_style(level);
+        write!(writer, "{style}{:>5}{style:#} ", level.as_str())?;
+
+        if let Some(scope) = ctx.event_scope() {
+            for span in scope.from_root() {
+                write!(writer, "{}{DIM}:{DIM:#}", span.name())?;
+            }
+            write!(writer, " ")?;
+        }
+
+        write!(writer, "{DIM}{}:{DIM:#} ", meta.target())?;
+        ctx.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
 /// Initialise the global tracing/logging subscriber.
 ///
-/// Sets up a compact stderr logger and installs a panic hook that logs panics.  When the
+/// Sets up a compact stderr logger, colored when stderr is a terminal and
+/// `NO_COLOR` isn't set, and installs a panic hook that logs panics.  When the
 /// `tracing-log` feature is enabled, also bridges the `log` crate to `tracing` so that libraries
 /// using `log::*` macros are captured.
 ///
@@ -229,8 +301,8 @@ pub fn init_tracing<T: AsRef<str>>(
 
     let subscriber = registry.with(env_filter).with(
         tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .compact(),
+            .event_format(LogFormat)
+            .with_writer(anstream::stderr),
     );
 
     tracing::subscriber::set_global_default(subscriber).map_err(|e| {
@@ -530,6 +602,76 @@ mod tests {
         let n = 42;
         let logs = logged_panic(move || panic!("formatted {n}"));
         assert!(logs.contains("formatted 42"), "{logs}");
+    }
+
+    // -- LogFormat -------------------------------------------------------------
+
+    /// Log one event of each level through `LogFormat` into a buffer, with
+    /// colors kept, and return what was written.
+    fn formatted_events() -> String {
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .event_format(LogFormat)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!("e msg");
+            tracing::warn!(answer = 42, "w msg");
+            tracing::info!("i msg");
+            tracing::debug!("d msg");
+            let span = tracing::info_span!("outer");
+            let _entered = span.enter();
+            tracing::trace!("t msg");
+        });
+        let bytes = out.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn log_format_colors_each_level() {
+        let logs = formatted_events();
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 5, "{logs}");
+        for (line, level) in lines.iter().zip([
+            Level::ERROR,
+            Level::WARN,
+            Level::INFO,
+            Level::DEBUG,
+            Level::TRACE,
+        ]) {
+            let style = level_style(level);
+            let name = format!("{style}{:>5}{style:#}", level.as_str());
+            assert!(line.contains(&name), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn log_format_without_colors() {
+        let mut plain = Vec::new();
+        let mut strip = anstream::StripStream::new(&mut plain);
+        std::io::Write::write_all(&mut strip, formatted_events().as_bytes()).unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        let lines: Vec<&str> = plain.lines().collect();
+        let [e, w, i, _, t] = lines.as_slice() else {
+            panic!("expected 5 lines: {plain}");
+        };
+        // "<time> <level> [spans: ]<target>: <fields>"
+        let target = module_path!();
+        assert!(e.ends_with(&format!("ERROR {target}: e msg")), "{plain}");
+        assert!(
+            w.ends_with(&format!(" WARN {target}: w msg answer=42")),
+            "{plain}"
+        );
+        assert!(i.ends_with(&format!(" INFO {target}: i msg")), "{plain}");
+        assert!(
+            t.ends_with(&format!("TRACE outer: {target}: t msg")),
+            "{plain}"
+        );
+        let time = e.split(' ').next().unwrap();
+        assert!(time.ends_with('Z') && time.contains('T'), "{time}");
     }
 
     #[test]

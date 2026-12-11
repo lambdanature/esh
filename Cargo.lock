@@ -269,6 +269,8 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 name = "esh"
 version = "0.1.2-dev"
 dependencies = [
+ "anstream",
+ "anstyle",
  "assert_cmd",
  "clap",
  "jiff",
@@ -960,7 +962,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
  "matchers",
- "nu-ansi-term",
  "once_cell",
  "regex-automata",
  "sharded-slab",

@@ -143,6 +143,18 @@ fn verbose_flag_accepted() {
 }
 
 #[test]
+fn piped_log_output_has_no_colors() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "-v", "version"])
+        .env_remove("CLICOLOR_FORCE")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(" INFO "))
+        .stderr(predicate::str::contains("\x1b").not());
+}
+
+#[test]
 fn multiple_verbose_flags_accepted() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     esh()

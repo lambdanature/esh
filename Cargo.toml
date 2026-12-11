@@ -19,11 +19,13 @@ path = "src/main.rs"
 [features]
 default = ["rustyline", "local-time"]
 local-time = ["dep:jiff"]
-tracing-log = ["dep:tracing-log"]
+tracing-log = ["dep:tracing-log", "tracing-subscriber/tracing-log"]
 rustyline = ["dep:rustyline"]
 reedline = ["dep:reedline"]
 
 [dependencies]
+anstream = "1.0.1"
+anstyle = "1.0.15"
 clap = { version = "4.5.58", features = ["derive", "env", "string"] }
 jiff = { version = "1.1.1", optional = true }
 os_str_bytes = { version = "7.1.1", default-features = false }
@@ -32,7 +34,14 @@ rustyline = { version = "19", optional = true }
 thiserror = "2.0.18"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-log = { version = "0.2.0", optional = true }
-tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+# Without the default "ansi" feature, which pulls in nu-ansi-term (#74);
+# LogFormat in src/util.rs colors the log with anstyle instead.
+tracing-subscriber = { version = "0.3.22", default-features = false, features = [
+    "env-filter",
+    "fmt",
+    "smallvec",
+    "std",
+] }
 
 [dev-dependencies]
 assert_cmd = "2.1.2"
