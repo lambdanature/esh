@@ -1,0 +1,19 @@
+[package]
+name = "esh-version"
+version = "0.1.2-dev"
+edition = "2021"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "Version strings with the git commit hash, dirty state and commit date, for esh shells."
+repository = "https://github.com/lambdanature/esh"
+keywords = ["version", "git", "cli"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+
+[lints]
+workspace = true

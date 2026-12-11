@@ -10,6 +10,7 @@
 //! |------|---------|-------------|
 //! | `rustyline` | on | Line editing and history at the interactive prompt, using [rustyline](https://docs.rs/rustyline). |
 //! | `reedline` | off | Line editing and history at the interactive prompt, using [reedline](https://docs.rs/reedline). Users choose with `shell --line-editor` when both are on. |
+//! | `git-version` | on | Versions name the commit they were built from, like `cargo --version`: `1.2.3 (3acc79c0c 2026-11-05)`, with `-dirty` for uncommitted changes. [`shell_config!`] uses it for the program's version; see [esh-version](https://docs.rs/esh-version). |
 //! | `local-time` | on | `ls -l` shows times in the local time zone, using [jiff](https://docs.rs/jiff). Without it, times are in UTC. |
 //! | `tracing-log` | off | Bridges the [`log`](https://docs.rs/log) crate to [`tracing`] so libraries that use `log::*` macros are captured by the tracing subscriber. |
 
@@ -43,3 +44,8 @@ pub use shell::{
 };
 pub use util::{get_cmd_basename, get_cmd_fallback, init_tracing, make_env_ident};
 pub use vfs::{Vfs, VfsLookup};
+
+// For `shell_config!`, which expands in the program's crate.
+#[cfg(feature = "git-version")]
+#[doc(hidden)]
+pub use esh_version;

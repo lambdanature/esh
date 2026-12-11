@@ -181,6 +181,37 @@ fn version_flag_shows_version() {
         .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
 }
 
+/// `esh <version> (<9 hex>[-dirty] YYYY-MM-DD)`: the tests run in a git checkout.
+#[cfg(feature = "git-version")]
+fn git_version_line() -> predicates::str::RegexPredicate {
+    let version = env!("CARGO_PKG_VERSION").replace('.', r"\.");
+    predicate::str::is_match(format!(
+        r"^esh {version} \([0-9a-f]{{9}}(-dirty)? [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}\)\r?\n$"
+    ))
+    .unwrap()
+}
+
+#[cfg(feature = "git-version")]
+#[test]
+fn version_command_shows_git_commit() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    esh()
+        .args(["-p", dir.path().to_str().unwrap(), "version"])
+        .assert()
+        .success()
+        .stdout(git_version_line());
+}
+
+#[cfg(feature = "git-version")]
+#[test]
+fn version_flag_shows_git_commit() {
+    esh()
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(git_version_line());
+}
+
 // -- path style ------------------------------------------------------------
 
 #[test]

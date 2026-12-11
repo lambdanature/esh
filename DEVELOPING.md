@@ -50,7 +50,7 @@ per Rust release (every six weeks) or when a tool has a fix you need:
 - [ ] `make coverage`, and bring test coverage up to level
 - [ ] `make test`
 - [ ] `make precommit`
-- [ ] Change version in Cargo.toml to release version (remove `-dev`)
+- [ ] Change version in Cargo.toml and esh-version/Cargo.toml to release version (remove `-dev`), also in esh's `esh-version` dependency
 - [ ] Tag and release on github.com
-- [ ] `cargo publish --dry-run`, then `cargo publish`
-- [ ] Change version in Cargo.toml to next -dev version
+- [ ] `cargo publish -p esh-version` first (esh depends on it), then `cargo publish --dry-run -p esh` and `cargo publish -p esh`
+- [ ] Change both versions (and the dependency) to the next -dev version

@@ -273,6 +273,7 @@ dependencies = [
  "anstyle",
  "assert_cmd",
  "clap",
+ "esh-version",
  "jiff",
  "os_str_bytes",
  "predicates",
@@ -283,6 +284,14 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "esh-version"
+version = "0.1.2-dev"
+dependencies = [
+ "proc-macro2",
+ "quote",
 ]
 
 [[package]]
