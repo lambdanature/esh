@@ -142,6 +142,82 @@ pub fn parse_mod_spec(input: TokenStream) -> Result<ModSpec, ParseError> {
     Ok(ModSpec { attrs, vis, name })
 }
 
+/// The values of a `git_info!` module, before they become tokens
+#[derive(Debug, PartialEq, Eq)]
+pub struct InfoValues {
+    /// `COMMIT_ID`
+    pub commit_id: Option<String>,
+    /// `SHORT_COMMIT_ID`
+    pub short_commit_id: Option<String>,
+    /// `DIRTY`
+    pub dirty: Option<bool>,
+    /// `COMMIT_DATE`
+    pub commit_date: Option<String>,
+    /// What `LONG_VERSION` adds to the package version, the same as `git_version!()`
+    pub suffix: String,
+}
+
+/// Work out the module's values from what the probe found
+pub fn info_values(info: Option<&git::VcsInfo>) -> InfoValues {
+    InfoValues {
+        commit_id: info.map(|i| i.sha.clone()),
+        short_commit_id: info.map(|i| git::short_sha(&i.sha).to_owned()),
+        dirty: info.and_then(|i| i.dirty),
+        commit_date: info.and_then(|i| i.date.clone()),
+        suffix: git::format_suffix(info),
+    }
+}
+
+fn opt_str(value: Option<&str>) -> TokenStream {
+    value.map_or_else(
+        || quote!(::core::option::Option::None),
+        |s| quote!(::core::option::Option::Some(#s)),
+    )
+}
+
+fn opt_bool(value: Option<bool>) -> TokenStream {
+    value.map_or_else(
+        || quote!(::core::option::Option::None),
+        |b| quote!(::core::option::Option::Some(#b)),
+    )
+}
+
+/// The expansion of `git_info!`: the caller's module filled with the constants
+pub fn git_info(spec: &ModSpec, probe: &Probe) -> TokenStream {
+    let ModSpec { attrs, vis, name } = spec;
+    let default_doc = (!spec.has_doc()).then(
+        || quote!(#[doc = "Build information for this crate, from `esh_version::git_info!`"]),
+    );
+    let triggers = rebuild_triggers(&probe.tracked);
+    let values = info_values(probe.info.as_ref());
+    let suffix = &values.suffix;
+    let commit_id = opt_str(values.commit_id.as_deref());
+    let short_commit_id = opt_str(values.short_commit_id.as_deref());
+    let dirty = opt_bool(values.dirty);
+    let commit_date = opt_str(values.commit_date.as_deref());
+    quote! {
+        #(#attrs)*
+        #default_doc
+        #vis mod #name {
+            #triggers
+
+            #[doc = "The package version, from `CARGO_PKG_VERSION`"]
+            pub const VERSION: &str = ::core::env!("CARGO_PKG_VERSION");
+            #[doc = "The version with the commit, the same text as `esh_version::git_version!()`"]
+            pub const LONG_VERSION: &str =
+                ::core::concat!(::core::env!("CARGO_PKG_VERSION"), #suffix);
+            #[doc = "The full commit id, `None` when unknown"]
+            pub const COMMIT_ID: ::core::option::Option<&str> = #commit_id;
+            #[doc = "The first 9 characters of the commit id, as used in `LONG_VERSION`"]
+            pub const SHORT_COMMIT_ID: ::core::option::Option<&str> = #short_commit_id;
+            #[doc = "Whether tracked files differed from the commit, `None` when unknown"]
+            pub const DIRTY: ::core::option::Option<bool> = #dirty;
+            #[doc = "The commit date as `YYYY-MM-DD`, `None` when unknown"]
+            pub const COMMIT_DATE: ::core::option::Option<&str> = #commit_date;
+        }
+    }
+}
+
 #[cfg(test)]
 // Tests may panic on failure.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -263,5 +339,122 @@ mod tests {
         let out = err.to_compile_error().to_string();
         assert!(out.contains("compile_error"), "{out}");
         assert!(out.contains("expected"), "{out}");
+    }
+
+    const FULL: &str = "3acc79c0c1234567890abcdef1234567890abcde";
+
+    fn vcs(dirty: Option<bool>, date: Option<&str>) -> git::VcsInfo {
+        git::VcsInfo {
+            sha: FULL.to_owned(),
+            dirty,
+            date: date.map(str::to_owned),
+        }
+    }
+
+    fn values(dirty: Option<bool>, date: Option<&str>, suffix: &str) -> InfoValues {
+        InfoValues {
+            commit_id: Some(FULL.to_owned()),
+            short_commit_id: Some("3acc79c0c".to_owned()),
+            dirty,
+            commit_date: date.map(str::to_owned),
+            suffix: suffix.to_owned(),
+        }
+    }
+
+    #[test]
+    fn values_git_clean() {
+        assert_eq!(
+            info_values(Some(&vcs(Some(false), Some("2026-11-05")))),
+            values(Some(false), Some("2026-11-05"), " (3acc79c0c 2026-11-05)")
+        );
+    }
+
+    #[test]
+    fn values_git_dirty() {
+        assert_eq!(
+            info_values(Some(&vcs(Some(true), Some("2026-11-05")))),
+            values(
+                Some(true),
+                Some("2026-11-05"),
+                " (3acc79c0c-dirty 2026-11-05)"
+            )
+        );
+    }
+
+    #[test]
+    fn values_dirty_unknown() {
+        assert_eq!(
+            info_values(Some(&vcs(None, Some("2026-11-05")))),
+            values(None, Some("2026-11-05"), " (3acc79c0c 2026-11-05)")
+        );
+    }
+
+    #[test]
+    fn values_packaged() {
+        assert_eq!(
+            info_values(Some(&vcs(Some(false), None))),
+            values(Some(false), None, " (3acc79c0c)")
+        );
+        assert_eq!(
+            info_values(Some(&vcs(Some(true), None))),
+            values(Some(true), None, " (3acc79c0c-dirty)")
+        );
+    }
+
+    #[test]
+    fn values_unknown() {
+        assert_eq!(
+            info_values(None),
+            InfoValues {
+                commit_id: None,
+                short_commit_id: None,
+                dirty: None,
+                commit_date: None,
+                suffix: String::new(),
+            }
+        );
+    }
+
+    fn empty_probe() -> Probe {
+        Probe {
+            info: None,
+            tracked: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn module_gets_a_default_doc() {
+        let out = git_info(&parse_ok(quote!(pub mod build)), &empty_probe()).to_string();
+        assert_eq!(out.matches("# [doc").count(), 7, "{out}");
+        assert!(out.contains("Build information for this crate"), "{out}");
+        assert!(out.contains("pub mod build"), "{out}");
+    }
+
+    #[test]
+    fn caller_doc_replaces_default() {
+        let spec = parse_ok(quote!(#[doc = "Mine"] mod build));
+        let out = git_info(&spec, &empty_probe()).to_string();
+        assert_eq!(out.matches("# [doc").count(), 7, "{out}");
+        assert!(!out.contains("Build information for this crate"), "{out}");
+        assert!(out.contains("\"Mine\""), "{out}");
+    }
+
+    #[test]
+    fn module_values_are_literals() {
+        let probe = Probe {
+            info: Some(vcs(Some(true), Some("2026-11-05"))),
+            tracked: vec![PathBuf::from("/x/HEAD")],
+        };
+        let out = git_info(&parse_ok(quote!(mod build)), &probe).to_string();
+        for needle in [
+            "include_bytes",
+            "\" (3acc79c0c-dirty 2026-11-05)\"",
+            FULL,
+            "\"3acc79c0c\"",
+            "Some (true)",
+            "\"2026-11-05\"",
+        ] {
+            assert!(out.contains(needle), "{needle} missing in {out}");
+        }
     }
 }
