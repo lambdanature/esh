@@ -1,5 +1,9 @@
 # Releases
 
+## Unreleased
+
+- **The parts of the version as constants.** The new `esh_version::git_info!(pub mod build)` writes a module with `VERSION`, `LONG_VERSION` (the same text as `git_version!()`), `COMMIT_ID`, `SHORT_COMMIT_ID`, `DIRTY` and `COMMIT_DATE`, all from one run of git and usable in `const` and `static` items. It is for programs that use the commit or the dirty state in code. An unknown dirty state (`git status` failed) is `None`, never reported as clean; the `git_version!()` text is unchanged. See `docs/ADR-004-git-info-module.md` (#82).
+
 ## 0.2.1 - 2026-12-11
 
 - **`esh-version` has a README**, so its crates.io page explains what the crate does. Both crates now list a crates.io category. No code changes (#80).
