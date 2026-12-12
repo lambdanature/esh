@@ -7,8 +7,9 @@
 use std::path::Path;
 
 use proc_macro::TokenStream;
-use quote::{quote, quote_spanned};
+use quote::quote_spanned;
 
+mod expand;
 mod git;
 
 /// The package version plus the commit it was built from, like `cargo --version`
@@ -46,24 +47,16 @@ pub fn git_version(input: TokenStream) -> TokenStream {
         }
         .into();
     }
-    expand().into()
+    expand::git_version(&probe()).into()
 }
 
-/// Expand `git_version!()` for the crate being compiled
-fn expand() -> proc_macro2::TokenStream {
-    let probe = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+/// Probe the crate being compiled; an empty probe when Cargo didn't say where it is
+fn probe() -> git::Probe {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
         || git::Probe {
             info: None,
             tracked: Vec::new(),
         },
         |dir| git::probe(Path::new(&dir)),
-    );
-    let suffix = git::format_suffix(probe.info.as_ref());
-    // `include_bytes!` makes Cargo rebuild when these files change; paths that aren't
-    // valid UTF-8 can't be written as a literal and are skipped.
-    let tracked = probe.tracked.iter().filter_map(|path| path.to_str());
-    quote! {{
-        #( const _: &[u8] = ::core::include_bytes!(#tracked); )*
-        ::core::concat!(::core::env!("CARGO_PKG_VERSION"), #suffix)
-    }}
+    )
 }
