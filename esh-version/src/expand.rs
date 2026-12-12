@@ -51,10 +51,12 @@ impl ModSpec {
     pub fn has_doc(&self) -> bool {
         self.attrs.iter().any(|attr| {
             attr.clone().into_iter().any(|tt| match tt {
-                TokenTree::Group(group) => matches!(
-                    group.stream().into_iter().next(),
-                    Some(TokenTree::Ident(ident)) if ident == "doc"
-                ),
+                TokenTree::Group(group) => {
+                    // A wrapping macro's `$m:meta` arrives as an invisible group
+                    let mut inner = Vec::new();
+                    flatten(group.stream(), &mut inner);
+                    matches!(inner.first(), Some(TokenTree::Ident(ident)) if ident == "doc")
+                }
                 _ => false,
             })
         })
@@ -299,6 +301,16 @@ mod tests {
         let spec = parse_ok(quote!(#[allow(dead_code)] mod b));
         assert_eq!(spec.attrs.len(), 1);
         assert!(!spec.has_doc());
+    }
+
+    #[test]
+    fn finds_doc_forwarded_by_another_macro() {
+        // `$(#[$m:meta])*` in a wrapping macro hands over `#[<invisible group>]`
+        let inner = none_group(quote!(doc = "x"));
+        let attr: TokenStream = quote!(#[#inner]);
+        let mut input = attr;
+        input.extend(quote!(mod b));
+        assert!(parse_ok(input).has_doc());
     }
 
     #[test]

@@ -28,6 +28,17 @@ macro_rules! wrap {
 
 wrap!(pub mod wrapped);
 
+macro_rules! wrap_with_attrs {
+    ($(#[$m:meta])* $v:vis mod $n:ident) => {
+        esh_version::git_info!($(#[$m])* $v mod $n);
+    };
+}
+
+wrap_with_attrs!(
+    /// Forwarded doc
+    mod wrapped_private
+);
+
 #[test]
 fn same_as_git_version() {
     assert_eq!(build::LONG_VERSION, esh_version::git_version!());
@@ -41,6 +52,7 @@ fn every_call_agrees() {
         no_prelude::LONG_VERSION,
         inner::LONG_VERSION,
         wrapped::LONG_VERSION,
+        wrapped_private::LONG_VERSION,
     ] {
         assert_eq!(long, build::LONG_VERSION);
     }
