@@ -3,12 +3,17 @@
 //! [`git_version!`] gives the version of the crate it is used in, formatted like
 //! `cargo --version`: `1.2.3 (3acc79c0c 2026-11-05)`. esh's `shell_config!` uses it when
 //! esh's `git-version` feature is on (the default).
+//!
+//! [`git_info!`] gives the same information as separate constants (version, commit id,
+//! dirty state, commit date) in a module of the calling crate, for programs that use the
+//! parts in code.
 
 use std::path::Path;
 
 use proc_macro::TokenStream;
-use quote::{quote, quote_spanned};
+use quote::quote_spanned;
 
+mod expand;
 mod git;
 
 /// The package version plus the commit it was built from, like `cargo --version`
@@ -46,24 +51,67 @@ pub fn git_version(input: TokenStream) -> TokenStream {
         }
         .into();
     }
-    expand().into()
+    expand::git_version(&probe()).into()
 }
 
-/// Expand `git_version!()` for the crate being compiled
-fn expand() -> proc_macro2::TokenStream {
-    let probe = std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
+/// The parts of the version as constants in a module of the calling crate
+///
+/// `git_info!(pub mod build)` writes a module `build` with these constants, all from one
+/// probe, the same one [`git_version!`] uses:
+///
+/// | Constant | Type | Example |
+/// |---|---|---|
+/// | `VERSION` | `&str` | `"1.2.3"`, the calling crate's `CARGO_PKG_VERSION` |
+/// | `LONG_VERSION` | `&str` | `"1.2.3 (3acc79c0c-dirty 2026-11-05)"`, same as [`git_version!`] |
+/// | `COMMIT_ID` | `Option<&str>` | the full commit id |
+/// | `SHORT_COMMIT_ID` | `Option<&str>` | `"3acc79c0c"`, its first 9 characters |
+/// | `DIRTY` | `Option<bool>` | whether tracked files differed from the commit |
+/// | `COMMIT_DATE` | `Option<&str>` | `"2026-11-05"` |
+///
+/// `COMMIT_ID` is `None` when neither git nor `.cargo_vcs_info.json` names the commit;
+/// `SHORT_COMMIT_ID`, `DIRTY` and `COMMIT_DATE` are then `None` too. `DIRTY` is also
+/// `None` when git found the commit but couldn't tell whether the tree is clean, so unknown
+/// is never mistaken for clean. A packaged crate has no `COMMIT_DATE`.
+///
+/// The visibility is yours to choose (`mod`, `pub mod`, `pub(crate) mod`, ...). Attributes,
+/// doc comments included, go inside the parentheses, before the visibility; without a doc
+/// comment the module gets a default one. Each call runs git again, so call it once per crate
+/// and use `LONG_VERSION` instead of a separate [`git_version!`].
+///
+/// # Examples
+///
+/// ```
+/// esh_version::git_info!(
+///     /// Where this build comes from
+///     pub mod build
+/// );
+///
+/// assert_eq!(build::LONG_VERSION, esh_version::git_version!());
+/// assert!(build::LONG_VERSION.starts_with(build::VERSION));
+/// let is_release = build::COMMIT_ID.is_some() && build::DIRTY == Some(false);
+/// # let _ = is_release;
+/// ```
+///
+/// Anything but `[attributes] [visibility] mod <name>` is a compile error:
+///
+/// ```compile_fail
+/// esh_version::git_info!(pub mod build {});
+/// ```
+#[proc_macro]
+pub fn git_info(input: TokenStream) -> TokenStream {
+    match expand::parse_mod_spec(input.into()) {
+        Ok(spec) => expand::git_info(&spec, &probe()).into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
+/// Probe the crate being compiled; an empty probe when Cargo didn't say where it is
+fn probe() -> git::Probe {
+    std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(
         || git::Probe {
             info: None,
             tracked: Vec::new(),
         },
         |dir| git::probe(Path::new(&dir)),
-    );
-    let suffix = git::format_suffix(probe.info.as_ref());
-    // `include_bytes!` makes Cargo rebuild when these files change; paths that aren't
-    // valid UTF-8 can't be written as a literal and are skipped.
-    let tracked = probe.tracked.iter().filter_map(|path| path.to_str());
-    quote! {{
-        #( const _: &[u8] = ::core::include_bytes!(#tracked); )*
-        ::core::concat!(::core::env!("CARGO_PKG_VERSION"), #suffix)
-    }}
+    )
 }

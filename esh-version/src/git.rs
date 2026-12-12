@@ -8,8 +8,8 @@ use std::process::Command;
 pub struct VcsInfo {
     /// Commit id, at least 9 hex characters
     pub sha: String,
-    /// Whether tracked files differ from the commit
-    pub dirty: bool,
+    /// Whether tracked files differ from the commit; `None` when git couldn't tell
+    pub dirty: Option<bool>,
     /// Commit date as `YYYY-MM-DD`
     pub date: Option<String>,
 }
@@ -30,13 +30,23 @@ pub fn format_suffix(info: Option<&VcsInfo>) -> String {
     let Some(info) = info else {
         return String::new();
     };
-    let short_sha = info.sha.get(..SHORT_SHA_LEN).unwrap_or(&info.sha);
-    let dirty = if info.dirty { "-dirty" } else { "" };
+    let short_sha = short_sha(&info.sha);
+    // An unknown state adds no marker, so the text stays what it always was
+    let dirty = if info.dirty == Some(true) {
+        "-dirty"
+    } else {
+        ""
+    };
     let date = info
         .date
         .as_ref()
         .map_or_else(String::new, |date| format!(" {date}"));
     format!(" ({short_sha}{dirty}{date})")
+}
+
+/// The first 9 characters of a commit id, or all of it if shorter
+pub fn short_sha(sha: &str) -> &str {
+    sha.get(..SHORT_SHA_LEN).unwrap_or(sha)
 }
 
 /// Read `git.sha1` and `git.dirty` from Cargo's `.cargo_vcs_info.json`
@@ -48,7 +58,8 @@ pub fn parse_cargo_vcs_info(json: &str) -> Option<VcsInfo> {
     if !is_commit_id(sha) {
         return None;
     }
-    let dirty = value_start(json, "dirty").is_some_and(|rest| rest.starts_with("true"));
+    // Cargo writes `"dirty": true` only for a dirty tree, so a missing key means clean
+    let dirty = Some(value_start(json, "dirty").is_some_and(|rest| rest.starts_with("true")));
     Some(VcsInfo {
         sha: sha.to_owned(),
         dirty,
@@ -137,8 +148,8 @@ fn from_git(dir: &Path, git: &str) -> Option<(VcsInfo, Vec<PathBuf>)> {
         return None;
     }
     let date = run(&["log", "-1", "--format=%cd", "--date=short"]).filter(|d| !d.is_empty());
-    let dirty = run(&["status", "--porcelain", "--untracked-files=no"])
-        .is_some_and(|status| !status.is_empty());
+    let dirty =
+        run(&["status", "--porcelain", "--untracked-files=no"]).map(|status| !status.is_empty());
 
     // Files that change when HEAD moves, a branch advances or the index changes
     let mut git_paths = vec![
@@ -165,7 +176,7 @@ fn from_git(dir: &Path, git: &str) -> Option<(VcsInfo, Vec<PathBuf>)> {
 mod tests {
     use super::*;
 
-    fn info(dirty: bool, date: Option<&str>) -> VcsInfo {
+    fn info(dirty: Option<bool>, date: Option<&str>) -> VcsInfo {
         VcsInfo {
             sha: "3acc79c0c1234567".to_owned(),
             dirty,
@@ -181,7 +192,7 @@ mod tests {
     #[test]
     fn suffix_clean_with_date() {
         assert_eq!(
-            format_suffix(Some(&info(false, Some("2026-11-05")))),
+            format_suffix(Some(&info(Some(false), Some("2026-11-05")))),
             " (3acc79c0c 2026-11-05)"
         );
     }
@@ -189,19 +200,39 @@ mod tests {
     #[test]
     fn suffix_dirty_with_date() {
         assert_eq!(
-            format_suffix(Some(&info(true, Some("2026-11-05")))),
+            format_suffix(Some(&info(Some(true), Some("2026-11-05")))),
             " (3acc79c0c-dirty 2026-11-05)"
         );
     }
 
     #[test]
     fn suffix_no_date() {
-        assert_eq!(format_suffix(Some(&info(false, None))), " (3acc79c0c)");
+        assert_eq!(
+            format_suffix(Some(&info(Some(false), None))),
+            " (3acc79c0c)"
+        );
+    }
+
+    #[test]
+    fn suffix_dirty_unknown() {
+        assert_eq!(
+            format_suffix(Some(&info(None, Some("2026-11-05")))),
+            " (3acc79c0c 2026-11-05)"
+        );
+    }
+
+    #[test]
+    fn short_sha_cuts_to_nine() {
+        assert_eq!(short_sha("3acc79c0c1234"), "3acc79c0c");
+        assert_eq!(short_sha("abc"), "abc");
     }
 
     #[test]
     fn suffix_dirty_no_date() {
-        assert_eq!(format_suffix(Some(&info(true, None))), " (3acc79c0c-dirty)");
+        assert_eq!(
+            format_suffix(Some(&info(Some(true), None))),
+            " (3acc79c0c-dirty)"
+        );
     }
 
     const SHA: &str = "3acc79c0c1234567890abcdef1234567890abcde";
@@ -215,7 +246,7 @@ mod tests {
             parse_cargo_vcs_info(&json),
             Some(VcsInfo {
                 sha: SHA.to_owned(),
-                dirty: false,
+                dirty: Some(false),
                 date: None,
             })
         );
@@ -226,7 +257,13 @@ mod tests {
         let json = format!(
             "{{\n  \"git\": {{\n    \"sha1\": \"{SHA}\",\n    \"dirty\": true\n  }},\n  \"path_in_vcs\": \"\"\n}}"
         );
-        assert!(parse_cargo_vcs_info(&json).unwrap().dirty);
+        assert_eq!(parse_cargo_vcs_info(&json).unwrap().dirty, Some(true));
+    }
+
+    #[test]
+    fn vcs_info_dirty_false() {
+        let json = format!("{{\"git\":{{\"sha1\":\"{SHA}\",\"dirty\":false}}}}");
+        assert_eq!(parse_cargo_vcs_info(&json).unwrap().dirty, Some(false));
     }
 
     #[test]
@@ -295,7 +332,7 @@ mod tests {
         assert_tracked_exist(&p);
         let i = p.info.unwrap();
         assert_eq!(i.sha.len(), 40);
-        assert!(!i.dirty);
+        assert_eq!(i.dirty, Some(false));
         assert_eq!(i.date.as_deref(), Some("2026-11-05"));
     }
 
@@ -304,7 +341,7 @@ mod tests {
         let d = temp_repo("modified");
         commit(&d, "a.txt", "1");
         std::fs::write(d.join("a.txt"), "2").unwrap();
-        assert!(probe(&d).info.unwrap().dirty);
+        assert_eq!(probe(&d).info.unwrap().dirty, Some(true));
     }
 
     #[test]
@@ -312,7 +349,7 @@ mod tests {
         let d = temp_repo("untracked");
         commit(&d, "a.txt", "1");
         std::fs::write(d.join("b.txt"), "2").unwrap();
-        assert!(!probe(&d).info.unwrap().dirty);
+        assert_eq!(probe(&d).info.unwrap().dirty, Some(false));
     }
 
     #[test]
@@ -361,6 +398,30 @@ mod tests {
         let p = probe_with(&d, "git-does-not-exist-clap");
         assert_eq!(p.info, None);
         assert_eq!(p.tracked, Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_failure_is_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_repo("statusfail");
+        commit(&d, "a.txt", "1");
+        let bin = temp_dir("statusfail-bin");
+        let wrapper = bin.join("git-no-status");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = status ] && exit 1; done\nexec git \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let i = probe_with(&d, wrapper.to_str().unwrap()).info.unwrap();
+        assert_eq!(i.sha.len(), 40);
+        assert_eq!(i.dirty, None);
+        assert_eq!(i.date.as_deref(), Some("2026-11-05"));
+        assert_eq!(
+            format_suffix(Some(&i)),
+            format!(" ({} 2026-11-05)", &i.sha[..9])
+        );
     }
 
     #[test]
@@ -416,7 +477,7 @@ mod tests {
         let index = d.join(".git/index");
         let before = std::fs::metadata(&index).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!probe(&d).info.unwrap().dirty);
+        assert_eq!(probe(&d).info.unwrap().dirty, Some(false));
         let after = std::fs::metadata(&index).unwrap().modified().unwrap();
         assert_eq!(before, after, "probe rewrote .git/index");
         assert!(!d.join(".git/index.lock").exists());

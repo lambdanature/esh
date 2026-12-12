@@ -1,6 +1,6 @@
 # esh-version
 
-A procedural macro that gives your crate's version plus the commit it was
+Procedural macros that give your crate's version plus the commit it was
 built from, the way `cargo --version` does:
 
 ```text
@@ -81,6 +81,65 @@ The result is a block, not a literal, so it can't go inside `concat!` or
 
 The design is in
 [ADR-002](https://github.com/lambdanature/esh/blob/main/docs/ADR-002-git-version.md).
+
+## The parts: `git_info!`
+
+When your program uses the commit or the dirty state in code (to decide
+whether a build is a release, to send them over the network, or to log them
+as separate fields), `git_info!` gives each part as a constant. It writes
+a module into your crate:
+
+```rust
+esh_version::git_info!(pub mod build);
+
+fn main() {
+    println!("{}", build::LONG_VERSION); // same as git_version!()
+    let is_release = build::COMMIT_ID.is_some() && build::DIRTY == Some(false);
+    println!("release build: {is_release}");
+}
+```
+
+| Constant | Type | Example |
+|---|---|---|
+| `VERSION` | `&str` | `"1.2.3"`, the crate's `CARGO_PKG_VERSION` |
+| `LONG_VERSION` | `&str` | `"1.2.3 (3acc79c0c-dirty 2026-11-05)"` |
+| `COMMIT_ID` | `Option<&str>` | the full commit id |
+| `SHORT_COMMIT_ID` | `Option<&str>` | `"3acc79c0c"` |
+| `DIRTY` | `Option<bool>` | `Some(true)` |
+| `COMMIT_DATE` | `Option<&str>` | `"2026-11-05"` |
+
+`LONG_VERSION` is always the same text as `git_version!()`; all values come
+from one run of git. In each case:
+
+| Built from | `COMMIT_ID` | `DIRTY` | `COMMIT_DATE` |
+|---|---|---|---|
+| A git checkout | `Some` | `Some(false)` or `Some(true)` | `Some` |
+| A git checkout where `git status` fails | `Some` | `None` | `Some` |
+| A packaged crate | `Some` | `Some(false)` or `Some(true)` | `None` |
+| Anything else | `None` | `None` | `None` |
+
+`SHORT_COMMIT_ID` is `Some` exactly when `COMMIT_ID` is. An unknown dirty
+state is `None`, never `Some(false)`, and adds no `-dirty` to the text.
+
+You choose the module's name and visibility: `mod git`, `pub mod build`,
+`pub(crate) mod version`. Rust doesn't pass attributes written on a macro
+call to the macro, so put them, doc comments included, inside the
+parentheses:
+
+```rust
+esh_version::git_info!(
+    /// Where this build comes from
+    pub mod build
+);
+```
+
+Without one, the module gets a default doc comment, so `missing_docs` stays
+quiet. The constants work in `const` and `static` items. Each call runs git
+again, so call `git_info!` once per crate and use its `LONG_VERSION` rather
+than also calling `git_version!()`.
+
+The design is in
+[ADR-004](https://github.com/lambdanature/esh/blob/main/docs/ADR-004-git-info-module.md).
 
 ## License
 
