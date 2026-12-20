@@ -304,8 +304,9 @@ mod editors {
 /// Read lines from `src`, split each into words and hand them to `dispatch`,
 /// until end of input or [`LoopStep::Exit`].
 ///
-/// `dispatch` also learns whether the first word was quoted, which keeps it
-/// from being expanded as an alias. `prompt` gives the prompt text and is
+/// `dispatch` gets the line as typed and split into words. It also learns
+/// whether the first word was quoted, which keeps it from being expanded as an
+/// alias. `prompt` gives the prompt text and is
 /// called before every line.
 ///
 /// `on_failed` is called once for every line that fails, with the message to
@@ -328,7 +329,7 @@ pub fn run_loop(
     on_failed: impl Fn(FailedLine<'_>, Option<&str>),
     interactive: bool,
     on_end: impl Fn(PromptEnd) -> EndAction,
-    mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
+    mut dispatch: impl FnMut(&str, &CommandLine) -> Result<LoopStep, ShellError>,
 ) -> Result<bool, ShellError> {
     let ends = |reason, can_continue| {
         let end = PromptEnd {
@@ -375,7 +376,7 @@ pub fn run_loop(
             continue;
         }
 
-        match dispatch(&cmd_line) {
+        match dispatch(&line, &cmd_line) {
             Ok(LoopStep::Continue) => {}
             Ok(LoopStep::Failed(failure)) => fail(Some(&line), failure, None),
             Ok(LoopStep::Exit) => {
@@ -417,7 +418,7 @@ mod tests {
 
     fn run(
         src: &mut dyn LineSource,
-        dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
+        mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
     ) -> Result<bool, ShellError> {
         run_loop(
             src,
@@ -426,7 +427,7 @@ mod tests {
             |_, _| {},
             false,
             |_| EndAction::End,
-            dispatch,
+            |_, line| dispatch(line),
         )
     }
 

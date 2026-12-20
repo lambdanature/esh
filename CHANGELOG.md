@@ -5,6 +5,7 @@
 ### Features
 
 - **Hear about failed prompt lines.** `ShellConfig::on_line_failed` sets a hook that is called once for every line at the prompt, typed or piped in, that fails. It gets the line as typed and the kind of failure (`LineFailure`), also for lines no handler sees, such as a mistyped command. A program that groups changes can use it to refuse a later `commit` (#100).
+- **Handlers can see the line as typed.** The new `Shell::current_line` returns the prompt line that is running, before aliases are expanded, for example to list queued changes the way the user wrote them (#103).
 
 ### Fixes
 
