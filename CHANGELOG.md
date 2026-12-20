@@ -1,6 +1,6 @@
 # Releases
 
-## 0.2.4 - unreleased
+## 0.2.4 - 2026-12-20
 
 ### Features
 
