@@ -3,7 +3,8 @@
 **Status:** Accepted
 **Date:** 2026-12-20
 **Issue:** [#89](https://github.com/lambdanature/esh/issues/89), failed lines added in
-[#100](https://github.com/lambdanature/esh/issues/100)
+[#100](https://github.com/lambdanature/esh/issues/100), the running line in
+[#103](https://github.com/lambdanature/esh/issues/103)
 
 ## Context
 
@@ -68,6 +69,14 @@ forever, from looping. Reading any line in between resets it.
 
 The hook is not called when the prompt stops with an error: `die!` in a
 handler, or a source that can no longer read.
+
+### The running line
+
+`Shell::current_line` returns the line that is running, as typed, so irsync can
+show a queued change the way the user wrote it. It is a `Shell` method with a
+default, not a new handler argument, so existing handlers and `Shell`
+implementations still compile. Between lines it is `None`, also in a prompt
+opened inside another. When the inner prompt ends, the outer line is back.
 
 ### Failed lines
 

@@ -159,6 +159,18 @@ pub trait Shell {
         Ok(write_to_terminal(kind, bytes)?)
     }
 
+    /// The prompt line that is running, as typed, before aliases are
+    /// expanded. Handlers can use it to show or keep what the user wrote.
+    ///
+    /// `None` when no line is running: for a command given on the command
+    /// line, and in hooks called between lines, such as
+    /// [`ShellConfig::prompt_text`]. In a prompt opened inside another, it is
+    /// the inner prompt's line. The default implementation is for shells
+    /// without a prompt and always returns `None`.
+    fn current_line(&self) -> Option<String> {
+        None
+    }
+
     /// Run `f` with the shell's [`Vfs`].
     ///
     /// The VFS is locked while `f` runs: other threads wait, and calling
@@ -324,6 +336,22 @@ struct BasicShell {
     aliases: Mutex<Aliases>,
     /// Where the running prompt's output goes; the terminal if unset.
     output: Mutex<Option<Arc<dyn PromptOutput>>>,
+    /// The prompt line that is running ([`Shell::current_line`]).
+    line: Mutex<Option<String>>,
+}
+
+/// Puts the previous running line back when a line or a prompt ends, however
+/// it ends.
+struct LineGuard<'a> {
+    shell: &'a BasicShell,
+    previous: Option<String>,
+}
+
+impl Drop for LineGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        self.shell.swap_line(previous);
+    }
 }
 
 /// Puts the shell's previous output back when a prompt ends, however it ends.
@@ -743,6 +771,7 @@ impl BasicShell {
                 exit_requested: AtomicBool::new(false),
                 aliases: Mutex::new(config_aliases.clone()),
                 output: Mutex::new(None),
+                line: Mutex::new(None),
                 config_aliases,
                 alias_error,
                 default_handler,
@@ -918,6 +947,8 @@ impl BasicShell {
             shell: self,
             previous,
         };
+        // Between this prompt's lines none is running, even inside another's.
+        let _outer_line = self.set_line(None);
         // Built once and reused for every line.
         let mut cmd = self.build_shell_cmd();
         let on_end = |end| {
@@ -946,7 +977,8 @@ impl BasicShell {
             on_failed,
             interactive,
             on_end,
-            |line| {
+            |typed, line| {
+                let _running = self.set_line(Some(typed.to_string()));
                 let expanded = self.lock_aliases().and_then(|a| a.expand(line));
                 let words = match expanded {
                     Ok(words) => words,
@@ -1016,6 +1048,21 @@ impl BasicShell {
         // The value is always whole, so a panic elsewhere can't have broken it.
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::replace(&mut *output, new)
+    }
+
+    /// Set the running line and return the previous one.
+    fn swap_line(&self, new: Option<String>) -> Option<String> {
+        // The value is always whole, so a panic elsewhere can't have broken it.
+        let mut line = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *line, new)
+    }
+
+    /// Set the running line until the returned guard is dropped.
+    fn set_line(&self, new: Option<String>) -> LineGuard<'_> {
+        LineGuard {
+            shell: self,
+            previous: self.swap_line(new),
+        }
     }
 
     fn lock_aliases(&self) -> Result<std::sync::MutexGuard<'_, Aliases>, ShellError> {
@@ -1187,6 +1234,13 @@ impl Shell for BasicShell {
             previous: self.swap_output(Some(output)),
         });
         self.run_repl(source, interactive)
+    }
+
+    fn current_line(&self) -> Option<String> {
+        self.line
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn write_output(&self, kind: OutputKind, bytes: &[u8]) -> Result<(), ShellError> {
@@ -2479,6 +2533,108 @@ mod tests {
             *seen.lock().expect("seen lock"),
             [LineFailure::Usage, LineFailure::HandlerError]
         );
+    }
+
+    type Lines = Arc<Mutex<Vec<Option<String>>>>;
+
+    /// A function that records `current_line` in `lines`.
+    fn line_recorder(lines: &Lines) -> impl Fn(&dyn Shell) + Send + Sync + 'static {
+        let lines = Arc::clone(lines);
+        move |sh| {
+            let line = sh.current_line();
+            lines.lock().expect("lines lock").push(line);
+        }
+    }
+
+    #[test]
+    fn handlers_see_the_line_as_typed() {
+        let lines = Lines::default();
+        let see = line_recorder(&lines);
+        let sh = ping_config(move |sh| {
+            see(sh);
+            HANDLER_SUCCESS
+        })
+        .alias("p", "ping")
+        .build();
+        record(sh.as_ref(), &["  'ping'  # why", "nope", "p"]);
+        assert_eq!(
+            *lines.lock().expect("lines lock"),
+            [Some("  'ping'  # why".to_string()), Some("p".to_string())]
+        );
+    }
+
+    #[test]
+    fn no_line_is_running_in_hooks_and_after_the_prompt() {
+        let lines = Lines::default();
+        let (text, failed, end) = (
+            line_recorder(&lines),
+            line_recorder(&lines),
+            line_recorder(&lines),
+        );
+        let sh = ping_config(|_| Err(ShellError::Fatal("bye".into())))
+            .prompt_text(Arc::new(move |sh| {
+                text(sh);
+                String::new()
+            }))
+            .on_line_failed(Arc::new(move |sh, _| failed(sh)))
+            .on_prompt_end(Arc::new(move |sh, _| {
+                end(sh);
+                EndAction::End
+            }))
+            .build();
+        record(sh.as_ref(), &["nope", "exit"]);
+        // Two prompts, one failed line and the end.
+        assert_eq!(*lines.lock().expect("lines lock"), [None, None, None, None]);
+        // Also after a handler ended the prompt with an error.
+        let mut src = ScriptSource::lines(&["ping"]);
+        assert!(sh.run_prompt_with(&mut src, true, None).is_err());
+        assert_eq!(sh.current_line(), None);
+    }
+
+    #[test]
+    fn nested_prompt_puts_the_outer_line_back() {
+        let lines = Lines::default();
+        let (see, text) = (line_recorder(&lines), line_recorder(&lines));
+        let depth = AtomicUsize::new(0);
+        let sh = ping_config(move |sh| {
+            see(sh);
+            if depth.fetch_add(1, Ordering::SeqCst) == 0 {
+                let mut inner = ScriptSource::lines(&["ping # inner"]);
+                let _ = sh.run_prompt_with(&mut inner, true, None)?;
+                see(sh);
+            }
+            HANDLER_SUCCESS
+        })
+        .prompt_text(Arc::new(move |sh| {
+            text(sh);
+            String::new()
+        }))
+        .build();
+        record(sh.as_ref(), &["ping # outer"]);
+        let outer = Some("ping # outer".to_string());
+        let inner = Some("ping # inner".to_string());
+        assert_eq!(
+            *lines.lock().expect("lines lock"),
+            [None, outer.clone(), None, inner, None, outer, None]
+        );
+    }
+
+    #[test]
+    fn no_line_is_running_on_the_command_line() {
+        let lines = Lines::default();
+        let see = line_recorder(&lines);
+        let sh = config("t")
+            .no_init_tracing()
+            .shared_cmds(Arc::new(SharedTestCmds::augment_subcommands))
+            .shared_handler(Arc::new(move |sh, _| {
+                see(sh);
+                HANDLER_SUCCESS
+            }))
+            .build();
+        let code = sh.run_args(&[os("t"), os("greet")]).expect("run failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(*lines.lock().expect("lines lock"), [None]);
+        assert_eq!(FakeShell::default().current_line(), None);
     }
 
     #[test]

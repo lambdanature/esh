@@ -245,6 +245,10 @@ handler that returned an error or a failing exit code. The hook runs after esh
 has reported the error, and the prompt goes on as usual. Showing help is not a
 failure.
 
+In a handler, `sh.current_line()` returns the prompt line that is running, as
+typed, for example to list queued changes the way the user wrote them. It is
+`None` for a command given on the command line.
+
 To run the prompt inside a UI of your own, bring the lines and take the output:
 
 ```rust
