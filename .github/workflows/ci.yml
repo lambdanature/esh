@@ -45,7 +45,7 @@ jobs:
       - name: Put an unzip on PATH
         if: runner.os == 'Windows'
         run: command -v unzip || echo "$GITHUB_WORKSPACE/.github/unzip" >> "$GITHUB_PATH"
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: ${{ steps.tools.outputs.list }}
       - run: make --version
@@ -64,7 +64,7 @@ jobs:
       - name: Read the tarpaulin version
         id: tools
         run: echo "tarpaulin=$(grep '^cargo-tarpaulin@' tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: ${{ steps.tools.outputs.tarpaulin }}
       - run: make coverage
