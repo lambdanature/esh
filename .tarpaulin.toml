@@ -20,5 +20,5 @@ out = ["Html", "Markdown"]
 # Optional: Ensure it checks lines specifically
 precision = 2
 
-# Fail the build if coverage is below 80%
-fail-under = 80.0
+# Fail the build if coverage is below 90%
+fail-under = 90.0

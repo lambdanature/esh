@@ -20,7 +20,7 @@ Read [DEVELOPING.md](DEVELOPING.md) for setup and the release checklist.
 | `make check` | Hook up to date, MSRV check, clippy, `cargo fmt --check` |
 | `make test` | Run tests with cargo-nextest. Don't use `cargo test` |
 | `make precommit` | Everything the hook runs: check, tests, `cargo audit`, MSRV build |
-| `make coverage` | cargo-tarpaulin; fails below 80% line coverage |
+| `make coverage` | cargo-tarpaulin; fails below 90% line coverage |
 | `make fix` | `cargo fmt` and `clippy --fix` |
 
 The minimum supported Rust version is `rust-version` in `Cargo.toml`
