@@ -337,6 +337,22 @@ impl Drop for OutputGuard<'_> {
     }
 }
 
+/// Puts the aliases of the outer prompt back when a prompt ends, however it
+/// ends.
+struct AliasGuard<'a> {
+    shell: &'a BasicShell,
+    previous: Aliases,
+}
+
+impl Drop for AliasGuard<'_> {
+    fn drop(&mut self) {
+        // If the lock is poisoned, every later use of the aliases reports it.
+        if let Ok(mut aliases) = self.shell.lock_aliases() {
+            std::mem::swap(&mut *aliases, &mut self.previous);
+        }
+    }
+}
+
 /// DSL for registering subcommands, arguments, and handlers
 ///
 /// No locks are required — all registration happens before the groups are moved into the
@@ -860,13 +876,18 @@ impl BasicShell {
     }
 
     /// Run the interactive prompt: read lines from `src` and run each as a
-    /// shared or prompt-only command, until `exit` or end of input.
+    /// shared or prompt-only command, until `exit` or end of input. It starts
+    /// with the aliases from the config and has its own from then on.
     ///
     /// Returns success, or exit code 1 when `interactive` is false and a
     /// line failed, so scripts piped into the prompt notice errors.
     fn run_repl(&self, src: &mut dyn LineSource, interactive: bool) -> HandlerResult {
         self.exit_requested.store(false, Ordering::SeqCst);
-        self.lock_aliases()?.clone_from(&self.config_aliases);
+        let previous = std::mem::replace(&mut *self.lock_aliases()?, self.config_aliases.clone());
+        let _restore = AliasGuard {
+            shell: self,
+            previous,
+        };
         // Built once and reused for every line.
         let mut cmd = self.build_shell_cmd();
         let on_end = |end| {
@@ -1873,6 +1894,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_nested_prompt_leaves_the_outer_aliases_alone() {
+        let sh = ping_config(|sh| {
+            // `x` belongs to the outer prompt, so it is unknown in here.
+            let lines = ["alias c", "alias x", "alias x=help", "alias inner=help"];
+            sh.run_prompt_with(&mut ScriptSource::lines(&lines), true, None)
+        })
+        .alias("c", "version")
+        .build();
+        let out = record(
+            sh.as_ref(),
+            &["alias x=version", "unalias c", "ping", "alias"],
+        );
+        // `c` from the inner prompt, then the outer prompt's list: only `x`.
+        assert_eq!(
+            out.text(OutputKind::Normal),
+            "alias c='version'\nalias x='version'\n"
+        );
+        assert_eq!(out.text(OutputKind::Error), "t: alias: x: not found\n");
+    }
+
+    #[test]
+    fn a_nested_prompt_that_fails_leaves_the_outer_aliases_alone() {
+        let sh = ping_config(|sh| {
+            let gone = ShellError::Io(io::Error::other("gone"));
+            sh.run_prompt_with(&mut ScriptSource::reads([Err(gone)]), true, None)
+        })
+        .build();
+        let out = record(sh.as_ref(), &["alias x=version", "ping", "x"]);
+        assert_eq!(out.text(OutputKind::Normal), "test-pkg 0.0.1\n");
+    }
+
     /// Runs a command that lists aliases on the shell it belongs to, once.
     struct CallsBack {
         shell: OnceLock<Weak<BasicShell>>,
@@ -2339,25 +2392,20 @@ mod tests {
                     .alias("it", "version 'it''s'"),
             );
             assert_eq!(sh.quoting(), quoting);
-            let code = repl(&sh, "alias p=C:\\Users\n", false).expect("repl failed");
-            assert_eq!(code, ExitCode::SUCCESS);
-            let (body, words) = {
-                let aliases = sh.lock_aliases().expect("lock");
-                // The config alias body is split with the same rules.
-                let line = crate::parse::CommandLine {
-                    words: vec![os("it")],
-                    first_word_quoted: false,
-                };
-                (
-                    aliases.get("p").map(str::to_string),
-                    aliases.expand(&line).expect("expand"),
-                )
+            // Shown while the prompt runs: its aliases are gone afterwards.
+            let out = record(sh.as_ref(), &[r"alias p=C:\Users", "alias p"]);
+            // The config alias body is split with the same rules.
+            let line = crate::parse::CommandLine {
+                words: vec![os("it")],
+                first_word_quoted: false,
             };
-            let (want_body, want_word) = match quoting {
-                Quoting::Posix => ("C:Users", "its"),
-                Quoting::PowerShell => (r"C:\Users", "it's"),
+            let words = sh.config_aliases.expand(&line).expect("expand");
+            let (want_shown, want_word) = match quoting {
+                Quoting::Posix => ("alias p='C:Users'\n", "its"),
+                Quoting::PowerShell => ("alias p='C:\\Users'\n", "it's"),
             };
-            assert_eq!(body.as_deref(), Some(want_body), "{quoting:?}");
+            assert_eq!(out.text(OutputKind::Normal), want_shown, "{quoting:?}");
+            assert_eq!(out.text(OutputKind::Error), "", "{quoting:?}");
             assert_eq!(words, [os("version"), os(want_word)], "{quoting:?}");
         }
     }

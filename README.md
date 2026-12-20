@@ -277,7 +277,8 @@ let cfg = shell_config!().alias("ll", "ls -l");
 
 These are there at the start of every prompt session, and also work on the
 command line when they come right after the program name (`mytool ll foo`).
-Aliases defined at the prompt last until the prompt ends.
+Aliases defined at the prompt last until the prompt ends. A prompt that a command
+opens inside another one has aliases of its own.
 
 ## Plugging in a VFS Backend
 

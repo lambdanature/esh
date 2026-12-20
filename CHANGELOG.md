@@ -1,5 +1,11 @@
 # Releases
 
+## 0.2.4 - unreleased
+
+### Fixes
+
+- **Aliases survive a nested prompt.** When a handler opened a prompt inside another prompt, the outer prompt lost the aliases defined in it. They are now back when the inner prompt ends (#95).
+
 ## 0.2.3 - 2026-12-20
 
 ### Features
