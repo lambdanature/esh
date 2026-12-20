@@ -1,5 +1,9 @@
 [test_config]
 # General Execution
+# Use Rust's own coverage support. The default on Linux (ptrace) patches the
+# test program while it runs, and crashed it after a dependency update (#113).
+# Set it here: with a config file, tarpaulin ignores --engine.
+engine = "Llvm"
 all-targets = true
 all-features = true
 force-clean = true
@@ -17,4 +21,4 @@ out = ["Html", "Markdown"]
 precision = 2
 
 # Fail the build if coverage is below 90%
-fail-under = 80.0
+fail-under = 90.0
