@@ -51,3 +51,20 @@ jobs:
       - run: make --version
       - run: make init-git
       - run: make precommit
+
+  # Fails when line coverage is below the limit in .tarpaulin.toml (#115). A
+  # job of its own, so the pre-commit hook stays fast. Linux only: the limit
+  # is for the code that builds there.
+  coverage:
+    name: make coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - name: Read the tarpaulin version
+        id: tools
+        run: echo "tarpaulin=$(grep '^cargo-tarpaulin@' tool-versions)" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: ${{ steps.tools.outputs.tarpaulin }}
+      - run: make coverage
