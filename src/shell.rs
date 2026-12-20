@@ -353,6 +353,25 @@ impl Drop for AliasGuard<'_> {
     }
 }
 
+/// Marks this thread as using the VFS, until dropped. Drop it before the
+/// lock on the VFS, or it could clear the next thread's mark.
+struct VfsOwnerGuard<'a>(&'a BasicShell);
+
+impl<'a> VfsOwnerGuard<'a> {
+    fn new(shell: &'a BasicShell) -> Result<Self, ShellError> {
+        *shell.lock_vfs_owner()? = Some(std::thread::current().id());
+        Ok(Self(shell))
+    }
+}
+
+impl Drop for VfsOwnerGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut owner) = self.0.lock_vfs_owner() {
+            *owner = None;
+        }
+    }
+}
+
 /// DSL for registering subcommands, arguments, and handlers
 ///
 /// No locks are required — all registration happens before the groups are moved into the
@@ -736,6 +755,13 @@ impl BasicShell {
             .map_err(|e| ShellError::Internal(format!("cwd mutex poisoned: {e}")))
     }
 
+    /// Lock the VFS, also after a panic in code that was using it. That code
+    /// only had a shared reference, so it can't have left the VFS half
+    /// changed; a backend with locks of its own has to look after those.
+    fn lock_vfs(&self) -> MutexGuard<'_, Option<Box<dyn Vfs>>> {
+        self.vfs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn lock_vfs_owner(&self) -> Result<MutexGuard<'_, Option<ThreadId>>, ShellError> {
         self.vfs_owner
             .lock()
@@ -1079,14 +1105,12 @@ impl Shell for BasicShell {
                 "the VFS is already in use: with_vfs was called inside with_vfs".into(),
             ));
         }
-        let guard = self
-            .vfs
-            .lock()
-            .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))?;
+        let guard = self.lock_vfs();
         let fs = guard.as_deref().ok_or_else(|| no_vfs(&self.name))?;
-        *self.lock_vfs_owner()? = Some(me);
+        // Both are released if `f` panics, the owner first.
+        let owner = VfsOwnerGuard::new(self)?;
         let result = f(fs);
-        *self.lock_vfs_owner()? = None;
+        drop(owner);
         drop(guard);
         result
     }
@@ -1252,10 +1276,7 @@ impl Shell for BasicShell {
             self.windows_paths
                 .store(style == PathStyle::Windows, Ordering::SeqCst);
             let vfs = (vfs_lookup)(&matches)?;
-            *self
-                .vfs
-                .lock()
-                .map_err(|e| ShellError::Internal(format!("vfs mutex poisoned: {e}")))? = Some(vfs);
+            *self.lock_vfs() = Some(vfs);
             *self.lock_cwd()? = PathBuf::from("/");
         }
 
@@ -3108,6 +3129,48 @@ mod tests {
             .expect_err("should fail");
         assert!(err.to_string().contains("inner"), "{err}");
         assert!(sh.with_vfs(&mut |_| Ok(())).is_ok());
+    }
+
+    /// Panics at the first write, then records like [`Recorder`].
+    #[derive(Default)]
+    struct PanicsOnce {
+        panicked: AtomicBool,
+        seen: Recorder,
+    }
+
+    impl PromptOutput for PanicsOnce {
+        fn write(&self, kind: OutputKind, bytes: &[u8]) -> io::Result<()> {
+            assert!(self.panicked.swap(true, Ordering::SeqCst), "output broke");
+            self.seen.write(kind, bytes)
+        }
+    }
+
+    #[test]
+    fn cat_works_again_after_a_caught_panic() {
+        let sh = mem_shell("t");
+        let out = Arc::new(PanicsOnce::default());
+        let cat = || {
+            let mut src = ScriptSource::lines(&["cat /d/f"]);
+            sh.run_prompt_with(&mut src, true, Some(out.clone()))
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cat));
+        assert!(caught.is_err(), "the output should have panicked");
+        let _ = cat().expect("prompt failed");
+        assert_eq!(out.seen.text(OutputKind::Error), "");
+        assert_eq!(out.seen.text(OutputKind::Normal), "hi");
+    }
+
+    #[test]
+    fn a_panic_in_with_vfs_does_not_break_other_threads_or_runs() {
+        let sh = build_basic_shell(mem_config("t"));
+        let version = [os("t"), os("version")];
+        let _ = sh.run_args(&version).expect("first run");
+        std::thread::scope(|s| {
+            let user = s.spawn(|| sh.with_vfs(&mut |_| panic!("handler broke")));
+            assert!(user.join().is_err(), "the handler should have panicked");
+        });
+        sh.with_vfs(&mut |_| Ok(())).expect("VFS after the panic");
+        let _ = sh.run_args(&version).expect("run after the panic");
     }
 
     #[test]

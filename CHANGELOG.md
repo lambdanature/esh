@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Aliases survive a nested prompt.** When a handler opened a prompt inside another prompt, the outer prompt lost the aliases defined in it. They are now back when the inner prompt ends (#95).
+- **The VFS works again after a caught panic.** If a handler or a program's `PromptOutput` panicked while the VFS was in use and the program caught it, every later `ls`, `cat`, `cd` or `with_vfs` failed (#94).
 
 ## 0.2.3 - 2026-12-20
 
