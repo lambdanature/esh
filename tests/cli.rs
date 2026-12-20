@@ -1062,3 +1062,25 @@ fn ll_and_la_aliases_at_the_prompt() {
         .stdout(predicate::str::contains("la="))
         .stdout(predicate::str::is_match(long_line("-", "3", "b.txt")).unwrap());
 }
+
+/// `/dev/full` refuses every write. esh can't report anything then, but it
+/// must not panic (exit code 101).
+#[test]
+#[cfg(target_os = "linux")]
+fn unwritable_output_is_not_a_panic() {
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full")
+    };
+    for arg in ["version", "--help", "--no-such-flag"] {
+        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin!("esh"))
+            .arg(arg)
+            .stdout(full())
+            .stderr(full())
+            .status()
+            .expect("run esh");
+        assert_eq!(status.code(), Some(1), "{arg}");
+    }
+}

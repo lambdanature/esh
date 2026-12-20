@@ -6,20 +6,24 @@ use clap::{
 use thiserror::Error;
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::ThreadId;
 
 use tracing::info;
 
 use crate::alias::{self, Aliases};
+use crate::embed::{
+    write_to_terminal, EndAction, LineSource, NormalOutput, OutputKind, PromptEndHook,
+    PromptOutput, PromptText,
+};
 use crate::ls::{self, at_path};
 use crate::parse::CommandLine;
 use crate::parse::Quoting;
 use crate::path_style::PathStyle;
-use crate::repl::{choose_input, open_source, InputMethod, LineSource, LoopStep};
+use crate::repl::{choose_input, open_source, InputMethod, LoopStep};
 use crate::vfs::{self, Vfs, VfsLookup};
 
 /// Errors returned by shell operations.
@@ -107,6 +111,52 @@ pub trait Shell {
             "{} has no interactive prompt",
             self.name()
         )))
+    }
+
+    /// Run the prompt like [`run_prompt`](Self::run_prompt), but on the
+    /// program's own `source` of lines. Aliases, quoting, `exit` and errors
+    /// work the same.
+    ///
+    /// `interactive` says whether a person is typing. If it is false, the
+    /// exit code is 1 when any line failed, as with piped input.
+    ///
+    /// `output` gets everything esh writes while the prompt runs. With
+    /// `None` that goes to stdout and stderr, or, inside another prompt, to
+    /// that prompt's output.
+    ///
+    /// A shell runs one prompt at a time; use a shell per prompt to run
+    /// several at once. The VFS commands need a VFS opened by
+    /// [`run`](Self::run) or [`run_args`](Self::run_args), so call this from
+    /// a handler if the shell has one.
+    ///
+    /// # Errors
+    ///
+    /// The source can no longer read, a handler returned
+    /// [`ShellError::Fatal`], or the shell has an invalid alias. The
+    /// default implementation is for shells without a prompt and always
+    /// returns [`ShellError::Internal`].
+    fn run_prompt_with(
+        &self,
+        source: &mut dyn LineSource,
+        interactive: bool,
+        output: Option<Arc<dyn PromptOutput>>,
+    ) -> HandlerResult {
+        let _ = (source, interactive, output);
+        Err(ShellError::Internal(format!(
+            "{} has no interactive prompt",
+            self.name()
+        )))
+    }
+
+    /// Write to the running prompt's [`PromptOutput`], or to stdout and
+    /// stderr if there is none. Handlers that use this instead of
+    /// `println!` also work when a program embeds the prompt.
+    ///
+    /// # Errors
+    ///
+    /// The output can't be written.
+    fn write_output(&self, kind: OutputKind, bytes: &[u8]) -> Result<(), ShellError> {
+        Ok(write_to_terminal(kind, bytes)?)
     }
 
     /// Run `f` with the shell's [`Vfs`].
@@ -205,7 +255,10 @@ fn error_message(name: &str, err: &ShellError) -> String {
 
 fn report(name: &str, result: Result<ExitCode, ShellError>) -> ExitCode {
     result.unwrap_or_else(|e| {
-        eprintln!("{}", error_message(name, &e));
+        let message = format!("{}\n", error_message(name, &e));
+        // Not `eprintln!`, which panics if stderr can't be written. The exit
+        // code still tells.
+        let _ = write_to_terminal(OutputKind::Error, message.as_bytes());
         ExitCode::FAILURE
     })
 }
@@ -261,8 +314,27 @@ struct BasicShell {
     alias_error: Option<String>,
     /// Runs when the command line has no subcommand ([`ShellConfig::default_handler`]).
     default_handler: Option<Handler>,
+    /// The prompt text ([`ShellConfig::prompt_text`]); `{name}> ` if unset.
+    prompt_text: Option<PromptText>,
+    /// Asked before the prompt ends ([`ShellConfig::on_prompt_end`]).
+    end_hook: Option<PromptEndHook>,
     /// The aliases of the running prompt session (`alias`, `unalias`).
     aliases: Mutex<Aliases>,
+    /// Where the running prompt's output goes; the terminal if unset.
+    output: Mutex<Option<Arc<dyn PromptOutput>>>,
+}
+
+/// Puts the shell's previous output back when a prompt ends, however it ends.
+struct OutputGuard<'a> {
+    shell: &'a BasicShell,
+    previous: Option<Arc<dyn PromptOutput>>,
+}
+
+impl Drop for OutputGuard<'_> {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        drop(self.shell.swap_output(previous));
+    }
 }
 
 /// DSL for registering subcommands, arguments, and handlers
@@ -468,7 +540,10 @@ enum BasicSharedCommands {
 fn handle_basic_shared_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerResult {
     match BasicSharedCommands::from_arg_matches(matches) {
         Ok(BasicSharedCommands::Version) => {
-            println!("{} {}", sh.pkg_name, sh.version);
+            sh.write_text(
+                OutputKind::Normal,
+                format_args!("{} {}\n", sh.pkg_name, sh.version),
+            )?;
             HANDLER_SUCCESS
         }
         Err(_) => Err(ShellError::CommandNotFound),
@@ -533,7 +608,8 @@ fn handle_vfs_shell_command(sh: &BasicShell, matches: &ArgMatches) -> HandlerRes
 
 fn vfs_pwd(sh: &dyn Shell) -> HandlerResult {
     let cwd = sh.cwd()?;
-    writeln!(io::stdout().lock(), "{}", sh.path_style().display(&cwd))?;
+    let text = format!("{}\n", sh.path_style().display(&cwd));
+    sh.write_output(OutputKind::Normal, text.as_bytes())?;
     HANDLER_SUCCESS
 }
 
@@ -549,9 +625,7 @@ fn vfs_cat(sh: &dyn Shell, inputs: &[String]) -> HandlerResult {
         let path = sh.resolve_path(input)?;
         sh.with_vfs(&mut |fs| {
             let mut file = fs.open(&path)?;
-            let mut out = io::stdout().lock();
-            io::copy(&mut file, &mut out)?;
-            out.flush()?;
+            io::copy(&mut file, &mut NormalOutput(sh))?;
             Ok(())
         })
         .map_err(|e| at_path(e, style, &path))?;
@@ -573,6 +647,8 @@ impl BasicShell {
             aliases: alias_defs,
             quoting,
             default_handler,
+            prompt_text,
+            end_hook,
         } = cfg;
         let has_vfs = vfs_lookup.is_some();
 
@@ -628,9 +704,12 @@ impl BasicShell {
                 quoting,
                 exit_requested: AtomicBool::new(false),
                 aliases: Mutex::new(config_aliases.clone()),
+                output: Mutex::new(None),
                 config_aliases,
                 alias_error,
                 default_handler,
+                prompt_text,
+                end_hook,
             }
         })
     }
@@ -790,45 +869,84 @@ impl BasicShell {
         self.lock_aliases()?.clone_from(&self.config_aliases);
         // Built once and reused for every line.
         let mut cmd = self.build_shell_cmd();
-        let prompt = format!("{}> ", self.name);
+        let on_end = |end| {
+            self.end_hook
+                .as_ref()
+                .map_or(EndAction::End, |hook| hook(self, end))
+        };
+        let prompt = || {
+            self.prompt_text
+                .as_ref()
+                .map_or_else(|| format!("{}> ", self.name), |text| text(self))
+        };
 
-        let all_ok = crate::repl::run_loop(src, &prompt, &self.name, self.quoting, |line| {
-            let words = self.lock_aliases()?.expand(line)?;
-            if words.is_empty() {
-                return Ok(LoopStep::Continue);
-            }
-            let matches = match cmd.try_get_matches_from_mut(words) {
-                Ok(m) => m,
-                Err(e) => {
-                    return Ok(match e.kind() {
-                        ErrorKind::DisplayHelp
-                        | ErrorKind::DisplayVersion
-                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                            print!("{e}");
-                            LoopStep::Continue
-                        }
-                        _ => {
-                            eprint!("{}", e.render());
-                            LoopStep::Failed
-                        }
-                    });
+        let all_ok = crate::repl::run_loop(
+            src,
+            prompt,
+            self.quoting,
+            |msg| self.report_error(msg),
+            interactive,
+            on_end,
+            |line| {
+                let words = self.lock_aliases()?.expand(line)?;
+                if words.is_empty() {
+                    return Ok(LoopStep::Continue);
                 }
-            };
-            let code = self.dispatch(&[&self.shell_group, &self.shared_group], &matches)?;
-            if self.exit_requested.load(Ordering::SeqCst) {
-                Ok(LoopStep::Exit)
-            } else if code == ExitCode::SUCCESS {
-                Ok(LoopStep::Continue)
-            } else {
-                Ok(LoopStep::Failed)
-            }
-        })?;
+                let matches = match cmd.try_get_matches_from_mut(words) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Ok(match e.kind() {
+                            ErrorKind::DisplayHelp
+                            | ErrorKind::DisplayVersion
+                            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                                self.write_text(OutputKind::Normal, &e)?;
+                                LoopStep::Continue
+                            }
+                            _ => {
+                                self.write_text(OutputKind::Error, e.render())?;
+                                LoopStep::Failed
+                            }
+                        });
+                    }
+                };
+                let code = self.dispatch(&[&self.shell_group, &self.shared_group], &matches)?;
+                // Taken, not just read: the end hook may keep the prompt going.
+                if self.exit_requested.swap(false, Ordering::SeqCst) {
+                    Ok(LoopStep::Exit)
+                } else if code == ExitCode::SUCCESS {
+                    Ok(LoopStep::Continue)
+                } else {
+                    Ok(LoopStep::Failed)
+                }
+            },
+        )?;
 
         if all_ok || interactive {
             HANDLER_SUCCESS
         } else {
             Ok(ExitCode::from(1))
         }
+    }
+
+    /// Write `text` as it is, with no newline added.
+    fn write_text(&self, kind: OutputKind, text: impl std::fmt::Display) -> Result<(), ShellError> {
+        self.write_output(kind, text.to_string().as_bytes())
+    }
+
+    /// Report an error as `<name>: <message>`. If even that can't be
+    /// written there is nowhere left to say so but the log.
+    fn report_error(&self, message: &str) {
+        let name = &self.name;
+        if let Err(e) = self.write_text(OutputKind::Error, format_args!("{name}: {message}\n")) {
+            tracing::debug!("can't write error message: {e}");
+        }
+    }
+
+    /// Set where output goes and return the previous place.
+    fn swap_output(&self, new: Option<Arc<dyn PromptOutput>>) -> Option<Arc<dyn PromptOutput>> {
+        // The value is always whole, so a panic elsewhere can't have broken it.
+        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *output, new)
     }
 
     fn lock_aliases(&self) -> Result<std::sync::MutexGuard<'_, Aliases>, ShellError> {
@@ -839,36 +957,39 @@ impl BasicShell {
 
     /// The `alias` command: define `NAME=VALUE`, show `NAME`, or list all.
     fn alias_command(&self, defs: &[String]) -> HandlerResult {
+        let show = |name: &str, body: &str| {
+            format!("alias {}\n", alias::definition(name, body, self.quoting))
+        };
+        // Written after the lock is released: the output may be the
+        // program's and may use the shell.
         let mut aliases = self.lock_aliases()?;
-        if defs.is_empty() {
-            for (name, body) in aliases.iter() {
-                println!("alias {}", alias::definition(name, body, self.quoting));
-            }
-            return HANDLER_SUCCESS;
-        }
-        let mut all_ok = true;
-        for def in defs {
-            let result = match def.split_once('=') {
-                Some((name, body)) => aliases.set(name, body),
-                None => aliases.get(def).map_or_else(
-                    || Err(format!("{def}: not found")),
-                    |body| {
-                        println!("alias {}", alias::definition(def, body, self.quoting));
-                        Ok(())
-                    },
-                ),
-            };
-            if let Err(e) = result {
-                eprintln!("{}: alias: {e}", self.name);
-                all_ok = false;
-            }
-        }
-        drop(aliases);
-        Ok(if all_ok {
-            ExitCode::SUCCESS
+        let results: Vec<Result<String, String>> = if defs.is_empty() {
+            aliases.iter().map(|(n, b)| Ok(show(n, b))).collect()
         } else {
-            ExitCode::from(1)
-        })
+            defs.iter()
+                .map(|def| match def.split_once('=') {
+                    Some((name, body)) => aliases.set(name, body).map(|()| String::new()),
+                    None => aliases
+                        .get(def)
+                        .map(|body| show(def, body))
+                        .ok_or_else(|| format!("{def}: not found")),
+                })
+                .collect()
+        };
+        drop(aliases);
+
+        let mut code = ExitCode::SUCCESS;
+        for result in results {
+            match result {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => self.write_text(OutputKind::Normal, text)?,
+                Err(e) => {
+                    self.report_error(&format!("alias: {e}"));
+                    code = ExitCode::from(1);
+                }
+            }
+        }
+        Ok(code)
     }
 
     /// The `unalias` command: remove the named aliases, or all of them.
@@ -878,15 +999,12 @@ impl BasicShell {
             aliases.clear();
             return HANDLER_SUCCESS;
         }
-        let mut all_ok = true;
-        for name in names {
-            if !aliases.remove(name) {
-                eprintln!("{}: unalias: {name}: not found", self.name);
-                all_ok = false;
-            }
-        }
+        let missing: Vec<&String> = names.iter().filter(|n| !aliases.remove(n)).collect();
         drop(aliases);
-        Ok(if all_ok {
+        for name in &missing {
+            self.report_error(&format!("unalias: {name}: not found"));
+        }
+        Ok(if missing.is_empty() {
             ExitCode::SUCCESS
         } else {
             ExitCode::from(1)
@@ -987,6 +1105,37 @@ impl Shell for BasicShell {
         self.start_prompt(explicit)
     }
 
+    fn run_prompt_with(
+        &self,
+        source: &mut dyn LineSource,
+        interactive: bool,
+        output: Option<Arc<dyn PromptOutput>>,
+    ) -> HandlerResult {
+        // `run_args` checks this too, but may never have been called.
+        if let Some(e) = &self.alias_error {
+            return Err(ShellError::Internal(e.clone()));
+        }
+        let _restore = output.map(|output| OutputGuard {
+            shell: self,
+            previous: self.swap_output(Some(output)),
+        });
+        self.run_repl(source, interactive)
+    }
+
+    fn write_output(&self, kind: OutputKind, bytes: &[u8]) -> Result<(), ShellError> {
+        // Not locked while writing: the program's output may use the shell.
+        let output = self
+            .output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match output {
+            Some(output) => output.write(kind, bytes)?,
+            None => write_to_terminal(kind, bytes)?,
+        }
+        Ok(())
+    }
+
     fn run(&self) -> Result<ExitCode, ShellError> {
         // The calling shell has already handled quotes and escapes, so the
         // arguments are used as they are. `args_os` doesn't panic on
@@ -1022,11 +1171,14 @@ impl Shell for BasicShell {
             Ok(m) => m,
             Err(e) => match e.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    print!("{e}");
+                    self.write_text(OutputKind::Normal, &e)?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 _ => {
-                    eprintln!("Invalid usage: {}", e.render());
+                    self.write_text(
+                        OutputKind::Error,
+                        format_args!("Invalid usage: {}\n", e.render()),
+                    )?;
                     return Ok(ExitCode::from(2));
                 }
             },
@@ -1034,7 +1186,10 @@ impl Shell for BasicShell {
         let action = match self.check_interactive(&matches) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("Invalid usage: {}", e.render());
+                self.write_text(
+                    OutputKind::Error,
+                    format_args!("Invalid usage: {}\n", e.render()),
+                )?;
                 return Ok(ExitCode::from(2));
             }
         };
@@ -1058,7 +1213,11 @@ impl Shell for BasicShell {
             });
 
             if let Err(e) = init_result {
-                eprintln!("warning: logging init failed: {e}");
+                // Only a warning, so failing to write it doesn't matter.
+                let _ = self.write_text(
+                    OutputKind::Error,
+                    format_args!("warning: logging init failed: {e}\n"),
+                );
             }
         }
 
@@ -1104,6 +1263,8 @@ pub struct ShellConfig {
     aliases: Vec<(String, String)>,
     quoting: Quoting,
     default_handler: Option<Handler>,
+    prompt_text: Option<PromptText>,
+    end_hook: Option<PromptEndHook>,
 }
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
@@ -1170,6 +1331,8 @@ impl ShellConfig {
             aliases: Vec::new(),
             quoting: Quoting::native(),
             default_handler: None,
+            prompt_text: None,
+            end_hook: None,
         }
     }
 
@@ -1230,6 +1393,40 @@ impl ShellConfig {
     /// prompt. A call with a subcommand, `--help` or `-i` works as before.
     pub fn default_handler(mut self, handler: Handler) -> Self {
         self.default_handler = Some(handler);
+        self
+    }
+
+    /// Choose the prompt text. `text` is called before every line, so it can
+    /// show state that handlers have changed. The default is `{name}> `.
+    ///
+    /// ```rust,ignore
+    /// cfg.prompt_text(Arc::new(move |sh| {
+    ///     format!("{} ({})> ", sh.name(), pending.load(Ordering::SeqCst))
+    /// }))
+    /// ```
+    pub fn prompt_text(mut self, text: PromptText) -> Self {
+        self.prompt_text = Some(text);
+        self
+    }
+
+    /// Call `hook` when the prompt is about to end, at `exit` or at end of
+    /// input (Ctrl-D). It can warn about unsaved work and keep an
+    /// interactive prompt running by returning [`EndAction::Continue`]. It
+    /// is not called when the prompt ends with an error, such as
+    /// [`die!`](crate::die) in a handler.
+    ///
+    /// ```rust,ignore
+    /// cfg.on_prompt_end(Arc::new(move |sh, end| {
+    ///     // Handlers set `warned` back to false at every change.
+    ///     if end.can_continue && unsaved() && !warned.swap(true, Ordering::SeqCst) {
+    ///         let _ = sh.write_output(OutputKind::Error, b"not saved; exit again to leave\n");
+    ///         return EndAction::Continue;
+    ///     }
+    ///     EndAction::End
+    /// }))
+    /// ```
+    pub fn on_prompt_end(mut self, hook: PromptEndHook) -> Self {
+        self.end_hook = Some(hook);
         self
     }
 
@@ -1309,6 +1506,7 @@ impl ShellConfig {
 mod tests {
     use super::*;
     use crate::die;
+    use crate::embed::{EndReason, PromptEnd};
     use crate::repl::StdinSource;
     use crate::vfs::FileKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1473,6 +1671,458 @@ mod tests {
                 .shell_cmds(Arc::new(PingCmds::augment_subcommands))
                 .shell_handler(ping),
         )
+    }
+
+    /// Returns the given reads in order, then end of input, and records the
+    /// prompt text it got for each.
+    struct ScriptSource {
+        reads: std::collections::VecDeque<Result<Option<String>, ShellError>>,
+        prompts: Vec<String>,
+    }
+
+    impl ScriptSource {
+        fn lines(lines: &[&str]) -> Self {
+            Self::reads(lines.iter().map(|l| Ok(Some((*l).to_string()))))
+        }
+
+        fn reads(reads: impl IntoIterator<Item = Result<Option<String>, ShellError>>) -> Self {
+            Self {
+                reads: reads.into_iter().collect(),
+                prompts: Vec::new(),
+            }
+        }
+    }
+
+    impl LineSource for ScriptSource {
+        fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError> {
+            self.prompts.push(prompt.to_string());
+            self.reads.pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    /// A shell named `t` whose prompt-only `ping` command runs `ping`.
+    fn ping_config(
+        ping: impl Fn(&dyn Shell) -> HandlerResult + Send + Sync + 'static,
+    ) -> ShellConfig {
+        config("t")
+            .no_init_tracing()
+            .quoting(Quoting::Posix)
+            .shell_cmds(Arc::new(PingCmds::augment_subcommands))
+            .shell_handler(Arc::new(move |sh, m| match PingCmds::from_arg_matches(m) {
+                Ok(PingCmds::Ping) => ping(sh),
+                Err(_) => Err(ShellError::CommandNotFound),
+            }))
+    }
+
+    /// [`ping_config`] with a handler that counts the calls in `pings`.
+    fn ping_counter(pings: &Arc<AtomicUsize>) -> ShellConfig {
+        let pings = Arc::clone(pings);
+        ping_config(move |_| {
+            pings.fetch_add(1, Ordering::SeqCst);
+            HANDLER_SUCCESS
+        })
+    }
+
+    #[test]
+    fn prompt_text_is_asked_before_every_line() {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::clone(&pings);
+        let sh = build_basic_shell(ping_counter(&pings).prompt_text(Arc::new(move |sh| {
+            format!("{} n={}> ", sh.name(), shown.load(Ordering::SeqCst))
+        })));
+        let mut src = ScriptSource::lines(&["ping", "ping"]);
+        let _ = sh.run_repl(&mut src, true).expect("repl failed");
+        // The last one is for the read that found the end of the input.
+        assert_eq!(src.prompts, ["t n=0> ", "t n=1> ", "t n=2> "]);
+    }
+
+    #[test]
+    fn prompt_text_defaults_to_the_name() {
+        let sh = build_basic_shell(config("t").no_init_tracing());
+        let mut src = ScriptSource::lines(&[]);
+        let _ = sh.run_repl(&mut src, true).expect("repl failed");
+        assert_eq!(src.prompts, ["t> "]);
+    }
+
+    /// Keeps what the shell writes, in order.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(OutputKind, Vec<u8>)>>);
+
+    impl Recorder {
+        fn text(&self, kind: OutputKind) -> String {
+            let writes = self.0.lock().expect("recorder lock").clone();
+            let bytes = writes
+                .into_iter()
+                .filter(|(k, _)| *k == kind)
+                .flat_map(|(_, b)| b)
+                .collect();
+            String::from_utf8(bytes).expect("UTF-8 output")
+        }
+    }
+
+    impl PromptOutput for Recorder {
+        fn write(&self, kind: OutputKind, bytes: &[u8]) -> io::Result<()> {
+            self.0
+                .lock()
+                .expect("recorder lock")
+                .push((kind, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// Run `lines` at `sh`'s prompt and return what the shell wrote.
+    fn record(sh: &dyn Shell, lines: &[&str]) -> Arc<Recorder> {
+        let out = Arc::new(Recorder::default());
+        let mut src = ScriptSource::lines(lines);
+        let _ = sh
+            .run_prompt_with(&mut src, true, Some(out.clone()))
+            .expect("prompt failed");
+        out
+    }
+
+    #[test]
+    fn embedded_prompt_sends_everything_to_the_output() {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::clone(&pings);
+        let sh = ping_counter(&pings)
+            .prompt_text(Arc::new(move |_| {
+                format!("n={}> ", shown.load(Ordering::SeqCst))
+            }))
+            .build();
+        let mut src = ScriptSource::reads(
+            [
+                "help",
+                "ping",
+                "version",
+                "nope",
+                "alias x=version",
+                "alias",
+                "unalias gone",
+                "unterminated '",
+            ]
+            .map(|l| Ok(Some(l.to_string())))
+            .into_iter()
+            .chain([Err(ShellError::InvalidInput("too long".into()))]),
+        );
+        let out = Arc::new(Recorder::default());
+        let code = sh
+            .run_prompt_with(&mut src, true, Some(out.clone()))
+            .expect("prompt failed");
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        assert_eq!(src.prompts.first().map(String::as_str), Some("n=0> "));
+        assert_eq!(src.prompts.last().map(String::as_str), Some("n=1> "));
+        let normal = out.text(OutputKind::Normal);
+        for part in ["Usage:", "test-pkg 0.0.1\n", "alias x='version'\n"] {
+            assert!(normal.contains(part), "{part:?} not in {normal:?}");
+        }
+        let error = out.text(OutputKind::Error);
+        for part in ["'nope'", "t: unalias: gone: not found\n", "t: too long\n"] {
+            assert!(error.contains(part), "{part:?} not in {error:?}");
+        }
+        // The unterminated quote, reported by the loop
+        assert_eq!(error.matches("\nt: ").count(), 3, "{error:?}");
+    }
+
+    #[test]
+    fn vfs_commands_write_to_the_output() {
+        let out = Arc::new(Recorder::default());
+        let sink = Arc::clone(&out);
+        let sh = mem_config("t")
+            .default_handler(Arc::new(move |sh, _| {
+                let mut src = ScriptSource::lines(&["cd d", "pwd", "ls f", "cat f"]);
+                sh.run_prompt_with(&mut src, false, Some(sink.clone()))
+            }))
+            .build();
+        let code = sh.run_args(&[os("t"), os("--path-style"), os("posix")]);
+        assert_eq!(code.expect("run failed"), ExitCode::SUCCESS);
+        assert_eq!(out.text(OutputKind::Normal), "/d\nf\nhi");
+        assert_eq!(out.text(OutputKind::Error), "");
+    }
+
+    #[test]
+    fn handlers_can_write_to_the_output() {
+        let sh = ping_config(|sh| {
+            sh.write_output(OutputKind::Normal, b"pong\n")?;
+            HANDLER_SUCCESS
+        })
+        .build();
+        assert_eq!(
+            record(sh.as_ref(), &["ping"]).text(OutputKind::Normal),
+            "pong\n"
+        );
+    }
+
+    #[test]
+    fn a_run_inside_the_prompt_uses_its_output() {
+        let sh = ping_config(|sh| sh.run_args(&[os("t"), os("--help")])).build();
+        let out = record(sh.as_ref(), &["ping"]);
+        assert!(out.text(OutputKind::Normal).contains("Usage:"));
+    }
+
+    #[test]
+    fn a_nested_prompt_keeps_the_output() {
+        let sh = ping_config(|sh| {
+            sh.run_prompt_with(&mut ScriptSource::lines(&["version"]), false, None)
+        })
+        .build();
+        let out = record(sh.as_ref(), &["ping", "version"]);
+        assert_eq!(
+            out.text(OutputKind::Normal),
+            "test-pkg 0.0.1\ntest-pkg 0.0.1\n"
+        );
+    }
+
+    /// Runs a command that lists aliases on the shell it belongs to, once.
+    struct CallsBack {
+        shell: OnceLock<Weak<BasicShell>>,
+        called: AtomicBool,
+        seen: Recorder,
+    }
+
+    impl PromptOutput for CallsBack {
+        fn write(&self, kind: OutputKind, bytes: &[u8]) -> io::Result<()> {
+            self.seen.write(kind, bytes)?;
+            if !self.called.swap(true, Ordering::SeqCst) {
+                let sh = self.shell.get().and_then(Weak::upgrade).expect("shell");
+                let mut src = ScriptSource::lines(&["alias inner=version", "alias inner"]);
+                let _ = sh
+                    .run_prompt_with(&mut src, true, None)
+                    .expect("nested prompt");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_may_call_the_shell() {
+        let sh = build_basic_shell(config("t").no_init_tracing().alias("a", "version"));
+        let out = Arc::new(CallsBack {
+            shell: OnceLock::new(),
+            called: AtomicBool::new(false),
+            seen: Recorder::default(),
+        });
+        assert!(out.shell.set(Arc::downgrade(&sh)).is_ok());
+        let mut src = ScriptSource::lines(&["alias"]);
+        let _ = sh
+            .run_prompt_with(&mut src, true, Some(out.clone()))
+            .expect("prompt failed");
+        assert!(out.seen.text(OutputKind::Normal).contains("alias inner="));
+    }
+
+    struct BrokenOutput;
+    impl PromptOutput for BrokenOutput {
+        fn write(&self, _: OutputKind, _: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("output is gone"))
+        }
+    }
+
+    #[test]
+    fn failing_output_does_not_stop_the_prompt() {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let sh = ping_counter(&pings).build();
+        let mut src = ScriptSource::lines(&["help", "version", "nope", "alias", "'", "ping"]);
+        let code = sh
+            .run_prompt_with(&mut src, false, Some(Arc::new(BrokenOutput)))
+            .expect("prompt failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(pings.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cat_does_not_retry_an_interrupted_output() {
+        /// Says "interrupted" at first; `io::copy` would try again.
+        #[derive(Default)]
+        struct Interrupted(AtomicUsize);
+        impl PromptOutput for Interrupted {
+            fn write(&self, kind: OutputKind, _: &[u8]) -> io::Result<()> {
+                if kind == OutputKind::Normal && self.0.fetch_add(1, Ordering::SeqCst) < 10 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+        }
+        let sh = mem_shell("t");
+        let out = Arc::new(Interrupted::default());
+        let mut src = ScriptSource::lines(&["cat /d/f"]);
+        let code = sh
+            .run_prompt_with(&mut src, false, Some(out.clone()))
+            .expect("prompt failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(out.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn output_is_restored_after_an_error() {
+        let sh = build_basic_shell(ping_config(|_| Err(ShellError::Fatal("bye".into()))));
+        let first = Arc::new(Recorder::default());
+        let mut src = ScriptSource::lines(&["version", "ping"]);
+        let res = sh.run_prompt_with(&mut src, true, Some(first.clone()));
+        assert!(matches!(res, Err(ShellError::Fatal(_))));
+        assert!(sh.output.lock().expect("output lock").is_none());
+
+        let second = record(sh.as_ref(), &["version"]);
+        assert_eq!(first.text(OutputKind::Normal), "test-pkg 0.0.1\n");
+        assert_eq!(second.text(OutputKind::Normal), "test-pkg 0.0.1\n");
+    }
+
+    #[test]
+    fn failed_line_sets_exit_code_only_when_not_interactive() {
+        let sh = config("t").no_init_tracing().build();
+        for (interactive, expected) in [(true, ExitCode::SUCCESS), (false, ExitCode::from(1))] {
+            let out = Arc::new(Recorder::default());
+            let code = sh
+                .run_prompt_with(&mut ScriptSource::lines(&["nope"]), interactive, Some(out))
+                .expect("prompt failed");
+            assert_eq!(code, expected, "interactive: {interactive}");
+        }
+    }
+
+    #[test]
+    fn run_prompt_with_reports_an_invalid_config_alias() {
+        let sh = config("t")
+            .no_init_tracing()
+            .alias("a=b", "version")
+            .build();
+        let res = sh.run_prompt_with(&mut ScriptSource::lines(&[]), true, None);
+        assert!(matches!(res, Err(ShellError::Internal(_))));
+    }
+
+    #[test]
+    fn run_prompt_with_default_is_an_error() {
+        let fake = FakeShell::default();
+        let res = fake.run_prompt_with(&mut ScriptSource::lines(&[]), true, None);
+        assert!(matches!(res, Err(ShellError::Internal(_))));
+        fake.write_output(OutputKind::Normal, b"").expect("stdout");
+        fake.write_output(OutputKind::Error, b"").expect("stderr");
+    }
+
+    type Ends = Arc<Mutex<Vec<PromptEnd>>>;
+
+    /// An end hook that records each call and answers `answer`.
+    fn recording_hook(ends: &Ends, answer: EndAction) -> PromptEndHook {
+        let ends = Arc::clone(ends);
+        Arc::new(move |_, end| {
+            ends.lock().expect("ends lock").push(end);
+            answer
+        })
+    }
+
+    const fn end(reason: EndReason, can_continue: bool) -> PromptEnd {
+        PromptEnd {
+            reason,
+            can_continue,
+        }
+    }
+
+    #[test]
+    fn exit_can_be_refused_once() {
+        let pings = Arc::new(AtomicUsize::new(0));
+        let warned = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::clone(&calls);
+        let sh = ping_counter(&pings)
+            .on_prompt_end(Arc::new(move |sh, end| {
+                hook_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(end.reason, EndReason::Exit);
+                if end.can_continue && warned.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = sh.write_output(OutputKind::Error, b"type exit again\n");
+                    return EndAction::Continue;
+                }
+                EndAction::End
+            }))
+            .build();
+        let out = record(sh.as_ref(), &["exit", "ping", "exit", "ping"]);
+        assert_eq!(pings.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(out.text(OutputKind::Error), "type exit again\n");
+    }
+
+    #[test]
+    fn endless_end_of_input_stops() {
+        let ends = Ends::default();
+        let sh = config("t")
+            .no_init_tracing()
+            .on_prompt_end(recording_hook(&ends, EndAction::Continue))
+            .build();
+        record(sh.as_ref(), &[]);
+        assert_eq!(
+            *ends.lock().expect("ends lock"),
+            [
+                end(EndReason::EndOfInput, true),
+                end(EndReason::EndOfInput, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn end_of_input_can_be_refused_again_after_a_line() {
+        let ends = Ends::default();
+        let pings = Arc::new(AtomicUsize::new(0));
+        let sh = ping_counter(&pings)
+            .on_prompt_end(recording_hook(&ends, EndAction::Continue))
+            .build();
+        let mut src = ScriptSource::reads([
+            Ok(None),
+            Ok(Some("ping".into())),
+            Ok(None),
+            Ok(Some("ping".into())),
+        ]);
+        let _ = sh
+            .run_prompt_with(&mut src, true, None)
+            .expect("prompt failed");
+        assert_eq!(pings.load(Ordering::SeqCst), 2);
+        let ends: Vec<bool> = ends
+            .lock()
+            .expect("ends lock")
+            .iter()
+            .map(|e| e.can_continue)
+            .collect();
+        assert_eq!(ends, [true, true, true, false]);
+    }
+
+    #[test]
+    fn piped_input_cannot_be_kept_going() {
+        for (lines, reason) in [
+            (&["exit", "ping"][..], EndReason::Exit),
+            (&[][..], EndReason::EndOfInput),
+        ] {
+            let ends = Ends::default();
+            let pings = Arc::new(AtomicUsize::new(0));
+            let sh = ping_counter(&pings)
+                .on_prompt_end(recording_hook(&ends, EndAction::Continue))
+                .build();
+            let _ = sh
+                .run_prompt_with(&mut ScriptSource::lines(lines), false, None)
+                .expect("prompt failed");
+            assert_eq!(*ends.lock().expect("ends lock"), [end(reason, false)]);
+            assert_eq!(pings.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn end_hook_is_not_called_after_an_error() {
+        let ends = Ends::default();
+        let sh = ping_config(|_| Err(ShellError::Fatal("bye".into())))
+            .on_prompt_end(recording_hook(&ends, EndAction::Continue))
+            .build();
+        let gone = ShellError::Io(io::Error::other("gone"));
+        for mut src in [
+            ScriptSource::lines(&["ping"]),
+            ScriptSource::reads([Err(gone)]),
+        ] {
+            assert!(sh.run_prompt_with(&mut src, true, None).is_err());
+        }
+        assert!(ends.lock().expect("ends lock").is_empty());
+    }
+
+    #[test]
+    fn exit_in_a_nested_prompt_ends_only_that_one() {
+        let sh =
+            ping_config(|sh| sh.run_prompt_with(&mut ScriptSource::lines(&["exit"]), true, None))
+                .build();
+        let out = record(sh.as_ref(), &["ping", "version"]);
+        assert_eq!(out.text(OutputKind::Normal), "test-pkg 0.0.1\n");
     }
 
     #[test]
@@ -2055,6 +2705,7 @@ mod tests {
     }
 
     /// A shell that only counts calls to `run_prompt`.
+    #[derive(Default)]
     struct FakeShell {
         prompts: AtomicUsize,
     }

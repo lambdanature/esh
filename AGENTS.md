@@ -76,6 +76,7 @@ two on why, if that isn't obvious.
 |---|---|
 | `src/shell.rs` | `ShellConfig` builder (shared / CLI / prompt command lists), `Shell` trait, `ShellError`, command dispatch, built-in commands |
 | `src/vfs.rs` | `Vfs` trait, its `Metadata` / `DirEntry` / `FileKind` types, path resolution |
+| `src/embed.rs` | What a program brings to embed the prompt: `LineSource`, `PromptOutput`, prompt text and end hook types |
 | `src/parse.rs` | POSIX-like line and escape parser |
 | `src/alias.rs` | Alias table and first-word expansion |
 | `src/repl.rs` | Interactive prompt: input methods (stdin, rustyline, reedline) and the read–parse–dispatch loop |
@@ -84,5 +85,6 @@ two on why, if that isn't obvious.
 | `src/main.rs` | Reference binary |
 | `src/dir_vfs.rs` | The reference binary's `Vfs` over a host folder (`std::fs` only); not part of the library |
 | `examples/greet.rs` | Small example of a custom command |
+| `examples/embed.rs` | Example of a program that runs the prompt on its own lines and output |
 | `tests/cli.rs` | Integration tests of the binary |
 | `.github/workflows/` | CI: `make precommit` (fmt, clippy, MSRV, tests, audit) on Linux, macOS and Windows |

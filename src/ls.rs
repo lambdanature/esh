@@ -2,12 +2,13 @@
 //! `-a` for hidden entries.
 
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
 
+use crate::embed::OutputKind;
 use crate::shell::{HandlerResult, Shell, ShellError, HANDLER_SUCCESS};
 use crate::vfs::FileKind;
 use crate::PathStyle;
@@ -79,10 +80,12 @@ pub fn run(sh: &dyn Shell, args: &LsArgs) -> HandlerResult {
         Ok(())
     })
     .map_err(|e| at_path(e, style, &path))?;
-    let mut out = io::stdout().lock();
+    let mut text = String::new();
     for line in render(&rows, args.long) {
-        writeln!(out, "{line}")?;
+        text.push_str(&line);
+        text.push('\n');
     }
+    sh.write_output(OutputKind::Normal, text.as_bytes())?;
     HANDLER_SUCCESS
 }
 

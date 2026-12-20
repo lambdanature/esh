@@ -1,5 +1,16 @@
 # Releases
 
+## 0.2.3 - unreleased
+
+### Features
+
+- **Embed the prompt in your program.** The new `Shell::run_prompt_with` runs the prompt on lines from your own `LineSource`, such as a text box, and can send everything esh writes to your own `PromptOutput`. Handlers can write there too with the new `Shell::write_output`. `ShellConfig::prompt_text` sets the prompt text before every line, and `ShellConfig::on_prompt_end` is called at `exit` and end of input and can keep an interactive prompt running, for example to warn about unsaved changes. See `docs/ADR-005-embed-prompt.md` and `examples/embed.rs` (#89).
+
+### Changes
+
+- **No panic when output can't be written.** `--help`, `version` and error messages panicked when stdout or stderr was closed early (`mytool --help | true`); this is now an ordinary error (#89).
+- **`exit` in a prompt that a handler opened inside another prompt** ends only the inner one (#89).
+
 ## 0.2.2 - 2026-12-12
 
 - **The parts of the version as constants.** The new `esh_version::git_info!(pub mod build)` writes a module with `VERSION`, `LONG_VERSION` (the same text as `git_version!()`), `COMMIT_ID`, `SHORT_COMMIT_ID`, `DIRTY` and `COMMIT_DATE`, all from one run of git and usable in `const` and `static` items. It is for programs that use the commit or the dirty state in code. An unknown dirty state (`git status` failed) is `None`, never reported as clean; the `git_version!()` text is unchanged. See `docs/ADR-004-git-info-module.md` (#82).

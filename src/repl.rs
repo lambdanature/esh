@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, Read, Write};
 
+use crate::embed::{EndAction, EndReason, LineSource, PromptEnd};
 use crate::parse::{CommandLine, Quoting};
 use crate::shell::ShellError;
 
@@ -16,18 +17,6 @@ pub enum LoopStep {
     Failed,
     /// Stop the loop.
     Exit,
-}
-
-/// Where the prompt's lines come from: plain stdin or a line editor.
-pub trait LineSource {
-    /// Read one line, without its line ending.
-    ///
-    /// `Ok(None)` means end of input. [`ShellError::InvalidInput`] rejects
-    /// just this line; any other error means the source is broken.
-    fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError>;
-
-    /// Remember a line the user entered, for editors that keep history.
-    fn add_history(&mut self, _line: &str) {}
 }
 
 /// Reads lines from any buffered reader, such as stdin, with no editing.
@@ -221,7 +210,8 @@ fn check_len(line: String) -> Result<Option<String>, ShellError> {
 /// they are kept thin.
 #[cfg(any(feature = "rustyline", feature = "reedline"))]
 mod editors {
-    use super::{check_len, LineSource};
+    use super::check_len;
+    use crate::embed::LineSource;
     use crate::shell::ShellError;
 
     #[cfg(feature = "rustyline")]
@@ -315,11 +305,15 @@ mod editors {
 /// until end of input or [`LoopStep::Exit`].
 ///
 /// `dispatch` also learns whether the first word was quoted, which keeps it
-/// from being expanded as an alias.
+/// from being expanded as an alias. `prompt` gives the prompt text and is
+/// called before every line.
 ///
-/// Bad lines and failing commands are reported on stderr as `<name>: <error>`
-/// and the loop goes on, except [`ShellError::Fatal`] (from `die!`), which
-/// ends it. Returns `Ok(true)` if every line succeeded.
+/// Bad lines and failing commands are passed to `report` and the loop goes on, except [`ShellError::Fatal`] (from `die!`), which
+/// ends it.
+///
+/// `on_end` is asked before the loop ends at `exit` or end of input. It can
+/// keep an `interactive` loop going, but not past two ends of input in a row:
+/// a closed terminal would report them forever. Returns `Ok(true)` if every line succeeded.
 ///
 /// # Errors
 ///
@@ -327,23 +321,40 @@ mod editors {
 /// line), or a handler's [`ShellError::Fatal`].
 pub fn run_loop(
     src: &mut dyn LineSource,
-    prompt: &str,
-    name: &str,
+    prompt: impl Fn() -> String,
     quoting: Quoting,
+    report: impl Fn(&str),
+    interactive: bool,
+    on_end: impl Fn(PromptEnd) -> EndAction,
     mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
 ) -> Result<bool, ShellError> {
+    let ends = |reason, can_continue| {
+        let end = PromptEnd {
+            reason,
+            can_continue,
+        };
+        on_end(end) == EndAction::End || !can_continue
+    };
     let mut all_ok = true;
+    let mut was_end_of_input = false;
     loop {
-        let line = match src.read_line(prompt) {
+        let line = match src.read_line(&prompt()) {
             Ok(Some(line)) => line,
-            Ok(None) => return Ok(all_ok),
+            Ok(None) => {
+                if ends(EndReason::EndOfInput, interactive && !was_end_of_input) {
+                    return Ok(all_ok);
+                }
+                was_end_of_input = true;
+                continue;
+            }
             Err(ShellError::InvalidInput(msg)) => {
-                eprintln!("{name}: {msg}");
+                report(&msg);
                 all_ok = false;
                 continue;
             }
             Err(e) => return Err(e),
         };
+        was_end_of_input = false;
         if !line.trim().is_empty() {
             src.add_history(&line);
         }
@@ -351,7 +362,7 @@ pub fn run_loop(
         let cmd_line = match crate::parse::parse_command_line(&line, quoting) {
             Ok(cmd_line) => cmd_line,
             Err(e) => {
-                eprintln!("{name}: {e}");
+                report(&e.to_string());
                 all_ok = false;
                 continue;
             }
@@ -363,11 +374,15 @@ pub fn run_loop(
         match dispatch(&cmd_line) {
             Ok(LoopStep::Continue) => {}
             Ok(LoopStep::Failed) => all_ok = false,
-            Ok(LoopStep::Exit) => return Ok(all_ok),
+            Ok(LoopStep::Exit) => {
+                if ends(EndReason::Exit, interactive) {
+                    return Ok(all_ok);
+                }
+            }
             // die!() in a handler ends the shell, as it does on the command line
             Err(e @ ShellError::Fatal(_)) => return Err(e),
             Err(e) => {
-                eprintln!("{name}: {e}");
+                report(&e.to_string());
                 all_ok = false;
             }
         }
@@ -396,6 +411,21 @@ mod tests {
         }
     }
 
+    fn run(
+        src: &mut dyn LineSource,
+        dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
+    ) -> Result<bool, ShellError> {
+        run_loop(
+            src,
+            || "t> ".into(),
+            Quoting::Posix,
+            |_| {},
+            false,
+            |_| EndAction::End,
+            dispatch,
+        )
+    }
+
     fn words(w: &[OsString]) -> Vec<String> {
         w.iter().map(|s| s.to_string_lossy().into_owned()).collect()
     }
@@ -404,7 +434,7 @@ mod tests {
     fn loop_dispatches_each_line() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a b", "c 'd e'"]);
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
+        let ok = run(&mut src, |l| {
             seen.push(words(&l.words));
             Ok(LoopStep::Continue)
         });
@@ -416,7 +446,7 @@ mod tests {
     fn loop_skips_blank_and_comment_lines() {
         let mut calls = 0;
         let mut src = VecSource::lines(&["", "   ", "# just a comment", "x"]);
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let ok = run(&mut src, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -428,7 +458,7 @@ mod tests {
     fn loop_stops_on_exit() {
         let mut seen = Vec::new();
         let mut src = VecSource::lines(&["a", "exit", "b"]);
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
+        let ok = run(&mut src, |l| {
             let w = words(&l.words);
             let step = if w == ["exit"] {
                 LoopStep::Exit
@@ -446,7 +476,7 @@ mod tests {
     fn loop_continues_after_error() {
         let mut calls = 0;
         let mut src = VecSource::lines(&["bad", "good"]);
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |l| {
+        let ok = run(&mut src, |l| {
             calls += 1;
             if words(&l.words) == ["bad"] {
                 Err(ShellError::Internal("boom".into()))
@@ -462,7 +492,7 @@ mod tests {
     fn loop_failed_step_marks_failure() {
         let mut src = VecSource::lines(&["x", "y"]);
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let ok = run(&mut src, |_| {
             calls += 1;
             Ok(if calls == 1 {
                 LoopStep::Failed
@@ -481,7 +511,7 @@ mod tests {
             Ok(Some("x".to_string())),
         ]));
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let ok = run(&mut src, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -496,7 +526,7 @@ mod tests {
             Ok(Some("x".to_string())),
         ]));
         let mut calls = 0;
-        let res = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let res = run(&mut src, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -508,7 +538,7 @@ mod tests {
     fn loop_reports_parse_error() {
         let mut src = VecSource::lines(&["unterminated '", "x"]);
         let mut calls = 0;
-        let ok = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let ok = run(&mut src, |_| {
             calls += 1;
             Ok(LoopStep::Continue)
         });
@@ -539,7 +569,7 @@ mod tests {
     fn loop_stops_on_fatal_error() {
         let mut src = VecSource::lines(&["die", "x"]);
         let mut calls = 0;
-        let res = run_loop(&mut src, "t> ", "t", Quoting::Posix, |_| {
+        let res = run(&mut src, |_| {
             calls += 1;
             Err(ShellError::Fatal("bye".into()))
         });
