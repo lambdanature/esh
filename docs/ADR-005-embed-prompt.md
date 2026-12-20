@@ -83,7 +83,8 @@ handler, or a source that can no longer read.
 - `LineSource` and `PromptOutput` are public, so changing them later can
   break programs.
 - esh must not hold its own locks while it calls the program's functions,
-  since those may call back into the shell.
+  since those may call back into the shell. One exception: `cat` passes a file
+  on while it uses the VFS, so the program's output must not use the VFS.
 - The VFS is opened by `run` and `run_args`. A program that calls
   `run_prompt_with` without them gets an error from the VFS commands.
 - No new dependencies.

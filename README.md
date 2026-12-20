@@ -212,6 +212,51 @@ a file of commands. The exit code is 1 if any line failed:
 mytool shell < commands.txt
 ```
 
+### Embedding the Prompt
+
+Two `ShellConfig` options adapt the prompt to your program, however it is
+opened:
+
+```rust
+let shell = shell_config!()
+    // Called before every line; the default is "mytool> "
+    .prompt_text(Arc::new(move |sh| format!("{} ({})> ", sh.name(), pending())))
+    // Called at `exit` and Ctrl-D; here it warns once. Your handlers set
+    // `warned` back to false at every change
+    .on_prompt_end(Arc::new(move |sh, end| {
+        if pending() == 0 || !end.can_continue || warned.swap(true, Ordering::SeqCst) {
+            return EndAction::End;
+        }
+        let _ = sh.write_output(OutputKind::Error, b"not saved; type exit again\n");
+        EndAction::Continue
+    }))
+    .build();
+```
+
+`end.can_continue` is false for piped input and at the second Ctrl-D in a row;
+the prompt then ends whatever the hook returns.
+
+To run the prompt inside a UI of your own, bring the lines and take the output:
+
+```rust
+shell.run_prompt_with(&mut my_text_box, true, Some(Arc::new(my_log_pane)))?;
+```
+
+- `my_text_box` implements `LineSource`: `read_line(prompt)` returns the next
+  line, or `None` at the end of the input.
+- `true` means a person is typing. With `false`, the exit code is 1 if any line
+  failed.
+- `my_log_pane` implements `PromptOutput` and gets everything esh writes, marked
+  as normal or error output. With `None`, it goes to stdout and stderr.
+
+Your handlers' own `println!` is not caught. Use `sh.write_output` in them
+instead; it writes to the same place, and to stdout or stderr outside an
+embedded prompt. Log messages still go to stderr; call `.no_init_tracing()` if
+your program does its own logging.
+
+[`examples/embed.rs`](examples/embed.rs) is a complete program:
+`cargo run --example embed`.
+
 ### Aliases
 
 At the prompt, `alias ll='ls -l'` makes `ll foo` run `ls -l foo`. `alias` lists

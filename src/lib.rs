@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod alias;
+mod embed;
 mod ls;
 mod parse;
 mod path_style;
@@ -33,6 +34,10 @@ pub mod vfs;
 
 pub mod prelude;
 
+pub use embed::{
+    EndAction, EndReason, LineSource, OutputKind, PromptEnd, PromptEndHook, PromptOutput,
+    PromptText,
+};
 pub use parse::{
     shell_parse_arg, shell_parse_arg_bytes, shell_parse_line, shell_parse_line_bytes, Quoting,
     ShellParseError,
