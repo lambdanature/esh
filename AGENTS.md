@@ -20,7 +20,7 @@ Read [DEVELOPING.md](DEVELOPING.md) for setup and the release checklist.
 | `make check` | Hook up to date, MSRV check, clippy, `cargo fmt --check` |
 | `make test` | Run tests with cargo-nextest. Don't use `cargo test` |
 | `make precommit` | Everything the hook runs: check, tests, `cargo audit`, MSRV build |
-| `make coverage` | cargo-tarpaulin; fails below 90% line coverage |
+| `make coverage` | cargo-tarpaulin; fails below 90% line coverage. CI runs it, the pre-commit hook doesn't |
 | `make fix` | `cargo fmt` and `clippy --fix` |
 
 The minimum supported Rust version is `rust-version` in `Cargo.toml`
@@ -87,4 +87,4 @@ two on why, if that isn't obvious.
 | `examples/greet.rs` | Small example of a custom command |
 | `examples/embed.rs` | Example of a program that runs the prompt on its own lines and output |
 | `tests/cli.rs` | Integration tests of the binary |
-| `.github/workflows/` | CI: `make precommit` (fmt, clippy, MSRV, tests, audit) on Linux, macOS and Windows |
+| `.github/workflows/` | CI: `make precommit` (fmt, clippy, MSRV, tests, audit) on Linux, macOS and Windows, and `make coverage` on Linux |

@@ -33,6 +33,12 @@ per Rust release (every six weeks) or when a tool has a fix you need:
    now flags.
 3. Commit the bump on its own, with the fixes, in its own PR.
 
+### Test coverage
+CI runs `make coverage` on Linux for every push. It fails when line coverage
+is below `fail-under` in `.tarpaulin.toml`. The pre-commit hook leaves it
+out to stay fast, so run it yourself before pushing a larger change. The
+report is in `target/tarpaulin/tarpaulin-report.html`.
+
 ### Setting up a Windows Build Host
 - Install newest PowerShell: `winget install --id Microsoft.PowerShell --source winget`
 - Install GNU Make (Windows: `winget install ezwinports.make`)
