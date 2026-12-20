@@ -44,7 +44,7 @@ per Rust release (every six weeks) or when a tool has a fix you need:
   `1.95.0-x86_64-pc-windows-msvc` on Intel/AMD. The MSRV check needs it
 
 ## Release Checklist
-- [ ] `cargo outdated --workspace --root-deps-only` lists our own dependencies that have a newer version. For one that `Cargo.toml` doesn't allow yet (`Compat` is `---`), read its release notes, raise the version in `Cargo.toml` and fix what breaks
+- [ ] `cargo outdated --workspace --root-deps-only` lists our own dependencies that have a newer version. `cargo update` in the next step can't make a breaking jump (such as 1.x to 2.0, or 0.53 to 0.54). For those, read the release notes, raise the version in `Cargo.toml` and fix what breaks. Don't go by the `Compat` column, it can show `---` for compatible updates too
 - [ ] Update `Cargo.lock`: `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update` (the variable keeps to crates that build with our MSRV). Until #64 is done, then put back the two crates that bring in a second `windows-sys`: `cargo update anstyle-query --precise 1.1.5` and `cargo update anstyle-wincon --precise 3.0.11`
 - [ ] `cargo tree -d -e normal,build --depth 0 --all-features --target x86_64-pc-windows-msvc` lists no `windows-sys` (`syn` twice is fine). If it does, `git checkout Cargo.lock` and update fewer crates. Check again after each one: `cargo update -p` can bring in a second `windows-sys` too
 - [ ] `cargo fix --allow-staged`
