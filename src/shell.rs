@@ -1729,7 +1729,7 @@ mod tests {
     // -- Interactive prompt ------------------------------------------------
 
     fn repl(sh: &BasicShell, script: &str, interactive: bool) -> HandlerResult {
-        let mut src = StdinSource::new(std::io::Cursor::new(script.as_bytes().to_vec()), false);
+        let mut src = StdinSource::new(std::io::Cursor::new(script.as_bytes().to_vec()), None);
         sh.run_repl(&mut src, interactive)
     }
 
