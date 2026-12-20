@@ -2409,7 +2409,7 @@ mod tests {
     fn line_failed_hook_hears_about_stdin_lines_too_long() {
         let long = "x".repeat(crate::repl::MAX_LINE_LEN + 1);
         let script = format!("{long}\nping\n");
-        let mut src = StdinSource::new(std::io::Cursor::new(script.into_bytes()), false);
+        let mut src = StdinSource::new(std::io::Cursor::new(script.into_bytes()), None);
         let seen = failures(ping_config(|_| HANDLER_SUCCESS), &mut src, false);
         assert!(
             matches!(seen.as_slice(), [(None, LineFailure::Read, _)]),
