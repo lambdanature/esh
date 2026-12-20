@@ -22,13 +22,24 @@ pub enum LoopStep {
 /// Reads lines from any buffered reader, such as stdin, with no editing.
 pub struct StdinSource<R> {
     reader: R,
-    prompt: bool,
+    /// Where the prompt is shown, if it is.
+    screen: Option<Box<dyn Write>>,
 }
 
 impl<R: BufRead> StdinSource<R> {
-    /// `prompt`: print the prompt before each line (only useful on a terminal).
-    pub const fn new(reader: R, prompt: bool) -> Self {
-        Self { reader, prompt }
+    /// `screen`: show the prompt there before each line (only useful on a
+    /// terminal).
+    pub fn new(reader: R, screen: Option<Box<dyn Write>>) -> Self {
+        Self { reader, screen }
+    }
+
+    /// Show `text`, if this source shows a prompt.
+    fn show(&mut self, text: &str) -> Result<(), ShellError> {
+        if let Some(screen) = &mut self.screen {
+            screen.write_all(text.as_bytes())?;
+            screen.flush()?;
+        }
+        Ok(())
     }
 
     /// Skip input up to and including the next newline, in bounded chunks.
@@ -50,11 +61,7 @@ impl<R: BufRead> StdinSource<R> {
 
 impl<R: BufRead> LineSource for StdinSource<R> {
     fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError> {
-        if self.prompt {
-            let mut out = std::io::stdout().lock();
-            write!(out, "{prompt}")?;
-            out.flush()?;
-        }
+        self.show(prompt)?;
 
         // Read at most the limit plus a \r\n ending, so a huge line can't fill
         // memory. The limit covers the line's content, not its ending.
@@ -62,6 +69,8 @@ impl<R: BufRead> LineSource for StdinSource<R> {
         let limit = u64::try_from(MAX_LINE_LEN + 2).unwrap_or(u64::MAX);
         let read = Read::take(&mut self.reader, limit).read_until(b'\n', &mut buf)?;
         if read == 0 {
+            // Ctrl-D leaves the cursor behind the prompt.
+            self.show("\n")?;
             return Ok(None);
         }
         let complete = buf.last() == Some(&b'\n');
@@ -78,6 +87,10 @@ impl<R: BufRead> LineSource for StdinSource<R> {
             return Err(ShellError::InvalidInput(format!(
                 "line longer than {MAX_LINE_LEN} bytes"
             )));
+        }
+        if !complete {
+            // Ended with Ctrl-D instead of Enter: the cursor is behind the line.
+            self.show("\n")?;
         }
 
         String::from_utf8(buf)
@@ -185,7 +198,7 @@ pub fn open_source(
     match method {
         InputMethod::Stdin => Ok(Box::new(StdinSource::new(
             std::io::BufReader::new(std::io::stdin()),
-            interactive,
+            interactive.then(|| Box::new(std::io::stdout()) as Box<dyn Write>),
         ))),
         #[cfg(feature = "rustyline")]
         InputMethod::Rustyline => Ok(Box::new(editors::RustylineSource::new()?)),
@@ -393,9 +406,11 @@ pub fn run_loop(
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::io::Cursor;
+    use std::rc::Rc;
 
     struct VecSource(VecDeque<Result<Option<String>, ShellError>>);
 
@@ -618,7 +633,7 @@ mod tests {
 
     #[test]
     fn stdin_source_with_prompt_still_reads() {
-        let mut src = StdinSource::new(Cursor::new(b"x\n".to_vec()), true);
+        let mut src = StdinSource::new(Cursor::new(b"x\n".to_vec()), Some(Box::new(Vec::new())));
         assert_eq!(src.read_line("t> ").unwrap(), Some("x".into()));
         assert_eq!(src.read_line("t> ").unwrap(), None);
     }
@@ -651,8 +666,44 @@ mod tests {
         src.add_history("version");
     }
 
+    /// A screen that tests can look at.
+    #[derive(Clone, Default)]
+    struct Screen(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Screen {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the screen shows after reading all of `input`. A terminal echoes
+    /// what is typed; that isn't part of it.
+    fn shown(input: &str) -> String {
+        let screen = Screen::default();
+        let reader = Cursor::new(input.as_bytes().to_vec());
+        let mut src = StdinSource::new(reader, Some(Box::new(screen.clone())));
+        while src.read_line("t> ").expect("read").is_some() {}
+        let bytes = screen.0.borrow().clone();
+        String::from_utf8(bytes).expect("UTF-8")
+    }
+
+    #[test]
+    fn stdin_ends_the_prompt_line_at_end_of_input() {
+        assert_eq!(shown(""), "t> \n");
+        // Enter already moved to the next line after `x`.
+        assert_eq!(shown("x\n"), "t> t> \n");
+    }
+
+    #[test]
+    fn stdin_ends_a_line_typed_without_enter() {
+        assert_eq!(shown("x"), "t> \nt> \n");
+    }
+
     fn read_all(input: &[u8]) -> Vec<Result<String, String>> {
-        let mut src = StdinSource::new(Cursor::new(input.to_vec()), false);
+        let mut src = StdinSource::new(Cursor::new(input.to_vec()), None);
         let mut out = Vec::new();
         loop {
             match src.read_line("") {
