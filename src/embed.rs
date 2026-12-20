@@ -121,3 +121,39 @@ pub enum EndAction {
 /// Called when the prompt is about to end. Set it with
 /// [`ShellConfig::on_prompt_end`](crate::ShellConfig::on_prompt_end).
 pub type PromptEndHook = Arc<dyn Fn(&dyn Shell, PromptEnd) -> EndAction + Send + Sync>;
+
+/// Why a line at the prompt failed.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineFailure {
+    /// The [`LineSource`] rejected the line with
+    /// [`ShellError::InvalidInput`], such as one that is too long.
+    Read,
+    /// The line can't be split into words, such as one with an open quote.
+    Parse,
+    /// An alias could not be expanded.
+    Alias,
+    /// The line doesn't fit the program's commands: an unknown command, or a
+    /// bad or missing argument. No handler ran.
+    Usage,
+    /// The command ended with an error. Usually its handler returned it, but
+    /// it can also be esh's own, such as help that can't be written.
+    HandlerError,
+    /// The handler returned an exit code other than success.
+    HandlerExitCode,
+}
+
+/// What a [`LineFailedHook`] learns about a failed line.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailedLine<'a> {
+    /// The line as typed, before aliases are expanded. `None` if the source
+    /// rejected it ([`LineFailure::Read`]).
+    pub line: Option<&'a str>,
+    /// Why it failed.
+    pub failure: LineFailure,
+}
+
+/// Called after a line at the prompt failed. Set it with
+/// [`ShellConfig::on_line_failed`](crate::ShellConfig::on_line_failed).
+pub type LineFailedHook = Arc<dyn Fn(&dyn Shell, FailedLine<'_>) + Send + Sync>;

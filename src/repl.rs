@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, Read, Write};
 
-use crate::embed::{EndAction, EndReason, LineSource, PromptEnd};
+use crate::embed::{EndAction, EndReason, FailedLine, LineFailure, LineSource, PromptEnd};
 use crate::parse::{CommandLine, Quoting};
 use crate::shell::ShellError;
 
@@ -14,7 +14,7 @@ pub enum LoopStep {
     /// The command ran; read the next line.
     Continue,
     /// The command failed and already reported why; read the next line.
-    Failed,
+    Failed(LineFailure),
     /// Stop the loop.
     Exit,
 }
@@ -308,8 +308,10 @@ mod editors {
 /// from being expanded as an alias. `prompt` gives the prompt text and is
 /// called before every line.
 ///
-/// Bad lines and failing commands are passed to `report` and the loop goes on, except [`ShellError::Fatal`] (from `die!`), which
-/// ends it.
+/// `on_failed` is called once for every line that fails, with the message to
+/// report unless `dispatch` has already reported it. The loop then goes on,
+/// except after [`ShellError::Fatal`] (from `die!`), which ends it without
+/// this call.
 ///
 /// `on_end` is asked before the loop ends at `exit` or end of input. It can
 /// keep an `interactive` loop going, but not past two ends of input in a row:
@@ -323,7 +325,7 @@ pub fn run_loop(
     src: &mut dyn LineSource,
     prompt: impl Fn() -> String,
     quoting: Quoting,
-    report: impl Fn(&str),
+    on_failed: impl Fn(FailedLine<'_>, Option<&str>),
     interactive: bool,
     on_end: impl Fn(PromptEnd) -> EndAction,
     mut dispatch: impl FnMut(&CommandLine) -> Result<LoopStep, ShellError>,
@@ -336,6 +338,10 @@ pub fn run_loop(
         on_end(end) == EndAction::End || !can_continue
     };
     let mut all_ok = true;
+    let mut fail = |line: Option<&str>, failure, message: Option<&str>| {
+        all_ok = false;
+        on_failed(FailedLine { line, failure }, message);
+    };
     let mut was_end_of_input = false;
     loop {
         let line = match src.read_line(&prompt()) {
@@ -348,8 +354,7 @@ pub fn run_loop(
                 continue;
             }
             Err(ShellError::InvalidInput(msg)) => {
-                report(&msg);
-                all_ok = false;
+                fail(None, LineFailure::Read, Some(&msg));
                 continue;
             }
             Err(e) => return Err(e),
@@ -362,8 +367,7 @@ pub fn run_loop(
         let cmd_line = match crate::parse::parse_command_line(&line, quoting) {
             Ok(cmd_line) => cmd_line,
             Err(e) => {
-                report(&e.to_string());
-                all_ok = false;
+                fail(Some(&line), LineFailure::Parse, Some(&e.to_string()));
                 continue;
             }
         };
@@ -373,7 +377,7 @@ pub fn run_loop(
 
         match dispatch(&cmd_line) {
             Ok(LoopStep::Continue) => {}
-            Ok(LoopStep::Failed) => all_ok = false,
+            Ok(LoopStep::Failed(failure)) => fail(Some(&line), failure, None),
             Ok(LoopStep::Exit) => {
                 if ends(EndReason::Exit, interactive) {
                     return Ok(all_ok);
@@ -382,8 +386,8 @@ pub fn run_loop(
             // die!() in a handler ends the shell, as it does on the command line
             Err(e @ ShellError::Fatal(_)) => return Err(e),
             Err(e) => {
-                report(&e.to_string());
-                all_ok = false;
+                let message = e.to_string();
+                fail(Some(&line), LineFailure::HandlerError, Some(&message));
             }
         }
     }
@@ -419,7 +423,7 @@ mod tests {
             src,
             || "t> ".into(),
             Quoting::Posix,
-            |_| {},
+            |_, _| {},
             false,
             |_| EndAction::End,
             dispatch,
@@ -495,7 +499,7 @@ mod tests {
         let ok = run(&mut src, |_| {
             calls += 1;
             Ok(if calls == 1 {
-                LoopStep::Failed
+                LoopStep::Failed(LineFailure::Usage)
             } else {
                 LoopStep::Continue
             })

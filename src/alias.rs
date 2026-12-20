@@ -42,6 +42,12 @@ impl Aliases {
         Ok(())
     }
 
+    /// Define an alias without checking it, to test what a broken one does.
+    #[cfg(test)]
+    pub fn set_unchecked(&mut self, name: &str, body: &str) {
+        self.defs.insert(name.to_string(), body.to_string());
+    }
+
     /// The body of alias `name`, if there is one.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.defs.get(name).map(String::as_str)

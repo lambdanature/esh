@@ -2,7 +2,8 @@
 
 **Status:** Accepted
 **Date:** 2026-12-20
-**Issue:** [#89](https://github.com/lambdanature/esh/issues/89)
+**Issue:** [#89](https://github.com/lambdanature/esh/issues/89), failed lines added in
+[#100](https://github.com/lambdanature/esh/issues/100)
 
 ## Context
 
@@ -33,6 +34,8 @@ These apply however the prompt is opened, including `mytool shell` and `-i`.
 - `on_prompt_end(f)`: `f` gets the shell and a `PromptEnd`, which holds the
   reason (`exit` or end of input) and whether the prompt can go on. It
   answers "end" or "continue".
+- `on_line_failed(f)`: `f` gets the shell and a `FailedLine`, which holds the
+  line as typed and the kind of failure. See "Failed lines" below.
 
 ### Given per run
 
@@ -65,6 +68,26 @@ forever, from looping. Reading any line in between resets it.
 
 The hook is not called when the prompt stops with an error: `die!` in a
 handler, or a source that can no longer read.
+
+### Failed lines
+
+irsync groups changes between `begin` and `commit`. If a line in the group
+fails, `commit` must not send the rest. A handler's own failure is known to
+the program, but esh rejects a mistyped line before any handler runs.
+
+So `on_line_failed` is called once for every failed line, after esh has
+reported it: rejected by the source, not parseable, a broken alias, a usage
+error, a handler's error, or a handler's exit code other than success.
+
+- It can't stop the prompt or change the exit code. Stopping at the first
+  failed line would be a separate decision.
+- What counts as failed is the same as for the exit code of piped input.
+  Showing help or the version doesn't, even when clap shows help because
+  arguments are missing.
+- It is not called when the prompt itself stops with an error, like the end
+  hook.
+- `FailedLine` and `LineFailure` are `#[non_exhaustive]`, so details and
+  kinds can be added later.
 
 ## Approaches considered
 
