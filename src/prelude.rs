@@ -12,9 +12,10 @@ pub use std::process::ExitCode;
 pub use std::sync::Arc;
 
 pub use crate::{
-    die, prompt_handler, shell_config, Augmentor, EndAction, EndReason, Handler, HandlerResult,
-    LineSource, OutputKind, PathStyle, PromptEnd, PromptEndHook, PromptOutput, PromptText, Quoting,
-    Shell, ShellConfig, ShellError, Vfs, VfsLookup, HANDLER_SUCCESS,
+    die, prompt_handler, shell_config, Augmentor, EndAction, EndReason, FailedLine, Handler,
+    HandlerResult, LineFailedHook, LineFailure, LineSource, OutputKind, PathStyle, PromptEnd,
+    PromptEndHook, PromptOutput, PromptText, Quoting, Shell, ShellConfig, ShellError, Vfs,
+    VfsLookup, HANDLER_SUCCESS,
 };
 pub use clap::{ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 pub use tracing::{debug, error, info, trace, warn};

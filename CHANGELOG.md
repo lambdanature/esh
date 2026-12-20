@@ -2,6 +2,10 @@
 
 ## 0.2.4 - unreleased
 
+### Features
+
+- **Hear about failed prompt lines.** `ShellConfig::on_line_failed` sets a hook that is called once for every line at the prompt, typed or piped in, that fails. It gets the line as typed and the kind of failure (`LineFailure`), also for lines no handler sees, such as a mistyped command. A program that groups changes can use it to refuse a later `commit` (#100).
+
 ### Fixes
 
 - **Aliases survive a nested prompt.** When a handler opened a prompt inside another prompt, the outer prompt lost the aliases defined in it. They are now back when the inner prompt ends (#95).

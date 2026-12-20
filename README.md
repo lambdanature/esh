@@ -214,7 +214,7 @@ mytool shell < commands.txt
 
 ### Embedding the Prompt
 
-Two `ShellConfig` options adapt the prompt to your program, however it is
+Three `ShellConfig` options adapt the prompt to your program, however it is
 opened:
 
 ```rust
@@ -230,11 +230,20 @@ let shell = shell_config!()
         let _ = sh.write_output(OutputKind::Error, b"not saved; type exit again\n");
         EndAction::Continue
     }))
+    // Called for every line that fails, even if no handler saw it. Here your
+    // `begin` sets `broken` to false, and your `commit` refuses if it is true
+    .on_line_failed(Arc::new(move |_sh, _failed| broken.store(true, Ordering::SeqCst)))
     .build();
 ```
 
 `end.can_continue` is false for piped input and at the second Ctrl-D in a row;
 the prompt then ends whatever the hook returns.
+
+`failed.line` is the line as typed, and `failed.failure` says why it failed: a
+line that was rejected or can't be parsed, a broken alias, a usage error, or a
+handler that returned an error or a failing exit code. The hook runs after esh
+has reported the error, and the prompt goes on as usual. Showing help is not a
+failure.
 
 To run the prompt inside a UI of your own, bring the lines and take the output:
 

@@ -16,8 +16,8 @@ use tracing::info;
 
 use crate::alias::{self, Aliases};
 use crate::embed::{
-    write_to_terminal, EndAction, LineSource, NormalOutput, OutputKind, PromptEndHook,
-    PromptOutput, PromptText,
+    write_to_terminal, EndAction, FailedLine, LineFailedHook, LineFailure, LineSource,
+    NormalOutput, OutputKind, PromptEndHook, PromptOutput, PromptText,
 };
 use crate::ls::{self, at_path};
 use crate::parse::CommandLine;
@@ -318,6 +318,8 @@ struct BasicShell {
     prompt_text: Option<PromptText>,
     /// Asked before the prompt ends ([`ShellConfig::on_prompt_end`]).
     end_hook: Option<PromptEndHook>,
+    /// Told about every failed line ([`ShellConfig::on_line_failed`]).
+    line_failed_hook: Option<LineFailedHook>,
     /// The aliases of the running prompt session (`alias`, `unalias`).
     aliases: Mutex<Aliases>,
     /// Where the running prompt's output goes; the terminal if unset.
@@ -665,6 +667,7 @@ impl BasicShell {
             default_handler,
             prompt_text,
             end_hook,
+            line_failed_hook,
         } = cfg;
         let has_vfs = vfs_lookup.is_some();
 
@@ -726,6 +729,7 @@ impl BasicShell {
                 default_handler,
                 prompt_text,
                 end_hook,
+                line_failed_hook,
             }
         })
     }
@@ -895,6 +899,14 @@ impl BasicShell {
                 .as_ref()
                 .map_or(EndAction::End, |hook| hook(self, end))
         };
+        let on_failed = |failed: FailedLine<'_>, message: Option<&str>| {
+            if let Some(message) = message {
+                self.report_error(message);
+            }
+            if let Some(hook) = &self.line_failed_hook {
+                hook(self, failed);
+            }
+        };
         let prompt = || {
             self.prompt_text
                 .as_ref()
@@ -905,11 +917,18 @@ impl BasicShell {
             src,
             prompt,
             self.quoting,
-            |msg| self.report_error(msg),
+            on_failed,
             interactive,
             on_end,
             |line| {
-                let words = self.lock_aliases()?.expand(line)?;
+                let expanded = self.lock_aliases().and_then(|a| a.expand(line));
+                let words = match expanded {
+                    Ok(words) => words,
+                    Err(e) => {
+                        self.report_error(&e.to_string());
+                        return Ok(LoopStep::Failed(LineFailure::Alias));
+                    }
+                };
                 if words.is_empty() {
                     return Ok(LoopStep::Continue);
                 }
@@ -924,8 +943,11 @@ impl BasicShell {
                                 LoopStep::Continue
                             }
                             _ => {
-                                self.write_text(OutputKind::Error, e.render())?;
-                                LoopStep::Failed
+                                // Still a usage error if it can't be shown.
+                                if let Err(e) = self.write_text(OutputKind::Error, e.render()) {
+                                    self.report_error(&e.to_string());
+                                }
+                                LoopStep::Failed(LineFailure::Usage)
                             }
                         });
                     }
@@ -937,7 +959,7 @@ impl BasicShell {
                 } else if code == ExitCode::SUCCESS {
                     Ok(LoopStep::Continue)
                 } else {
-                    Ok(LoopStep::Failed)
+                    Ok(LoopStep::Failed(LineFailure::HandlerExitCode))
                 }
             },
         )?;
@@ -1286,6 +1308,7 @@ pub struct ShellConfig {
     default_handler: Option<Handler>,
     prompt_text: Option<PromptText>,
     end_hook: Option<PromptEndHook>,
+    line_failed_hook: Option<LineFailedHook>,
 }
 
 /// Create a [`ShellConfig`] with Cargo metadata filled in automatically.
@@ -1354,6 +1377,7 @@ impl ShellConfig {
             default_handler: None,
             prompt_text: None,
             end_hook: None,
+            line_failed_hook: None,
         }
     }
 
@@ -1448,6 +1472,33 @@ impl ShellConfig {
     /// ```
     pub fn on_prompt_end(mut self, hook: PromptEndHook) -> Self {
         self.end_hook = Some(hook);
+        self
+    }
+
+    /// Call `hook` once for every line at the prompt that fails, after esh
+    /// has reported the error, at an interactive prompt and with piped input.
+    /// It gets the line as typed and the [`LineFailure`]: that includes lines
+    /// no handler sees, such as a mistyped command. A program that groups
+    /// changes can use it to refuse a later `commit`.
+    ///
+    /// The hook only learns about the failure: the prompt goes on, and the
+    /// exit code stays the same. A line that shows help or the version isn't
+    /// a failure. That includes a command that shows its help when its
+    /// arguments are missing (clap's `arg_required_else_help`).
+    ///
+    /// It is not called when the prompt itself ends with an error: [`die!`](crate::die)
+    /// in a handler, or a source that can no longer read. If a handler opens
+    /// a prompt inside the prompt, the hook is called for that one's lines
+    /// too, and then for the outer line if it fails as a result.
+    ///
+    /// ```rust,ignore
+    /// cfg.on_line_failed(Arc::new(move |_sh, _failed| {
+    ///     // `begin` sets this back to false; `commit` refuses while it is true.
+    ///     group_broken.store(true, Ordering::SeqCst);
+    /// }))
+    /// ```
+    pub fn on_line_failed(mut self, hook: LineFailedHook) -> Self {
+        self.line_failed_hook = Some(hook);
         self
     }
 
@@ -2167,6 +2218,246 @@ mod tests {
             assert!(sh.run_prompt_with(&mut src, true, None).is_err());
         }
         assert!(ends.lock().expect("ends lock").is_empty());
+    }
+
+    /// What a line-failed hook got: the line, the failure, and what esh had
+    /// written as errors by then.
+    type Failures = Vec<(Option<String>, LineFailure, String)>;
+
+    /// Run `src` at the prompt of a shell from `cfg` and collect what its
+    /// line-failed hook gets. The exit code must not depend on the hook.
+    fn failures(cfg: ShellConfig, src: &mut dyn LineSource, interactive: bool) -> Failures {
+        let seen = Arc::new(Mutex::new(Failures::new()));
+        let out = Arc::new(Recorder::default());
+        let (in_hook, errors) = (Arc::clone(&seen), Arc::clone(&out));
+        let sh = cfg
+            .on_line_failed(Arc::new(move |sh, failed| {
+                assert_eq!(sh.name(), "t");
+                in_hook.lock().expect("seen lock").push((
+                    failed.line.map(str::to_string),
+                    failed.failure,
+                    errors.text(OutputKind::Error),
+                ));
+            }))
+            .build();
+        let code = sh
+            .run_prompt_with(src, interactive, Some(out))
+            .expect("prompt failed");
+        let seen = seen.lock().expect("seen lock").clone();
+        let failed = !interactive && !seen.is_empty();
+        assert_eq!(code, ExitCode::from(u8::from(failed)));
+        seen
+    }
+
+    /// Check that `line`, between two good ones, is the only failure, that it
+    /// was reported as `message` before the hook ran, and that the prompt went on.
+    fn check_failure(
+        result: fn() -> HandlerResult,
+        line: Result<&str, &str>,
+        failure: LineFailure,
+        message: &str,
+    ) {
+        for interactive in [true, false] {
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&prompts);
+            let cfg = ping_config(move |_| result()).prompt_text(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                String::new()
+            }));
+            let mut src = ScriptSource::reads([
+                Ok(Some("version".into())),
+                line.map(|l| Some(l.to_string()))
+                    .map_err(|e| ShellError::InvalidInput(e.into())),
+                Ok(Some("version".into())),
+            ]);
+            let seen = failures(cfg, &mut src, interactive);
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            for (got_line, got_failure, errors) in seen {
+                assert_eq!(got_line.as_deref(), line.ok());
+                assert_eq!(got_failure, failure);
+                assert!(errors.contains(message), "{errors:?}");
+            }
+            assert_eq!(prompts.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    #[test]
+    fn line_failed_hook_gets_rejected_lines() {
+        check_failure(
+            || HANDLER_SUCCESS,
+            Err("too long"),
+            LineFailure::Read,
+            "t: too long\n",
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_gets_parse_errors() {
+        check_failure(
+            || HANDLER_SUCCESS,
+            Ok("  ping 'open"),
+            LineFailure::Parse,
+            "t: ",
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_gets_usage_errors() {
+        for (line, message) in [
+            ("nope  # comment", "'nope'"),
+            ("ping --bad", "'--bad'"),
+            ("unalias", "required"),
+        ] {
+            check_failure(|| HANDLER_SUCCESS, Ok(line), LineFailure::Usage, message);
+        }
+    }
+
+    #[test]
+    fn line_failed_hook_gets_handler_errors() {
+        check_failure(
+            || Err(ShellError::Internal("boom".into())),
+            Ok("ping"),
+            LineFailure::HandlerError,
+            "t: Internal error: boom\n",
+        );
+        // What the handler returns doesn't change the kind.
+        check_failure(
+            || Err(ShellError::InvalidInput("boom".into())),
+            Ok("ping"),
+            LineFailure::HandlerError,
+            "boom",
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_gets_exit_codes() {
+        check_failure(
+            || Ok(ExitCode::from(3)),
+            Ok("ping"),
+            LineFailure::HandlerExitCode,
+            "",
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_gets_alias_errors() {
+        /// Breaks an alias, which `alias` itself would refuse, then uses it.
+        struct BrokenAlias<'a>(&'a BasicShell, ScriptSource);
+        impl LineSource for BrokenAlias<'_> {
+            fn read_line(&mut self, prompt: &str) -> Result<Option<String>, ShellError> {
+                self.0.lock_aliases()?.set_unchecked("bad", "ping 'open");
+                self.1.read_line(prompt)
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let in_hook = Arc::clone(&seen);
+        let sh = build_basic_shell(ping_config(|_| HANDLER_SUCCESS).on_line_failed(Arc::new(
+            move |_, failed| {
+                let line = failed.line.map(str::to_string);
+                in_hook
+                    .lock()
+                    .expect("seen lock")
+                    .push((line, failed.failure));
+            },
+        )));
+        let out = Arc::new(Recorder::default());
+        let mut src = BrokenAlias(&sh, ScriptSource::lines(&["bad x", "ping"]));
+        let code = sh
+            .run_prompt_with(&mut src, false, Some(out.clone()))
+            .expect("prompt failed");
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [(Some("bad x".to_string()), LineFailure::Alias)]
+        );
+        let errors = out.text(OutputKind::Error);
+        assert!(errors.contains("alias bad: "), "{errors:?}");
+    }
+
+    #[test]
+    fn line_failed_hook_gets_the_line_before_aliases() {
+        let cfg = ping_config(|_| HANDLER_SUCCESS).alias("p", "ping --bad");
+        let seen = failures(cfg, &mut ScriptSource::lines(&["p x"]), false);
+        assert!(
+            matches!(seen.as_slice(), [(Some(l), LineFailure::Usage, _)] if l == "p x"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_hears_about_stdin_lines_too_long() {
+        let long = "x".repeat(crate::repl::MAX_LINE_LEN + 1);
+        let script = format!("{long}\nping\n");
+        let mut src = StdinSource::new(std::io::Cursor::new(script.into_bytes()), false);
+        let seen = failures(ping_config(|_| HANDLER_SUCCESS), &mut src, false);
+        assert!(
+            matches!(seen.as_slice(), [(None, LineFailure::Read, _)]),
+            "{} failures",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn line_failed_hook_skips_lines_that_work() {
+        let lines = [
+            "",
+            "# comment",
+            "ping",
+            "help",
+            "help ping",
+            "ping --help",
+            "version",
+            "exit",
+        ];
+        for interactive in [true, false] {
+            let cfg = ping_config(|_| HANDLER_SUCCESS);
+            let seen = failures(cfg, &mut ScriptSource::lines(&lines), interactive);
+            assert!(seen.is_empty(), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn line_failed_hook_is_not_called_when_the_prompt_breaks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let in_hook = Arc::clone(&calls);
+        let sh = ping_config(|_| Err(ShellError::Fatal("bye".into())))
+            .on_line_failed(Arc::new(move |_, _| {
+                in_hook.fetch_add(1, Ordering::SeqCst);
+            }))
+            .build();
+        let gone = ShellError::Io(io::Error::other("gone"));
+        for mut src in [
+            ScriptSource::lines(&["ping"]),
+            ScriptSource::reads([Err(gone)]),
+        ] {
+            assert!(sh.run_prompt_with(&mut src, true, None).is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn line_failed_hook_keeps_the_kind_when_the_error_cannot_be_shown() {
+        struct Closed;
+        impl PromptOutput for Closed {
+            fn write(&self, _: OutputKind, _: &[u8]) -> io::Result<()> {
+                Err(io::Error::other("closed"))
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let in_hook = Arc::clone(&seen);
+        let sh = ping_config(|_| HANDLER_SUCCESS)
+            .on_line_failed(Arc::new(move |_, failed| {
+                in_hook.lock().expect("seen lock").push(failed.failure);
+            }))
+            .build();
+        let mut src = ScriptSource::lines(&["nope", "help"]);
+        let _ = sh
+            .run_prompt_with(&mut src, true, Some(Arc::new(Closed)))
+            .expect("prompt failed");
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [LineFailure::Usage, LineFailure::HandlerError]
+        );
     }
 
     #[test]
